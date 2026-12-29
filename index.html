@@ -5928,7 +5928,8 @@
                     let teks = await ambil(pg);
                     let m = kitabCocokkan(ocr, teks);
                     if (!m || m.score < 0.7) { // halaman cetak bisa menyeberang ke halaman berikutnya
-                        teks = (pg > 1 ? await ambil(pg - 1) : '') + ' ' + teks + ' ' + await ambil(pg + 1);
+                        const [sebelum, sesudah] = await Promise.all([pg > 1 ? ambil(pg - 1) : '', ambil(pg + 1)]);
+                        teks = sebelum + ' ' + teks + ' ' + sesudah;
                         m = kitabCocokkan(ocr, teks);
                     }
                     kitabInfo.skor = Math.max(kitabInfo.skor, m?.score || 0);
@@ -6244,9 +6245,14 @@
         // Turath: pencarian frasa -> daftar kitab (satu entri per book_id)
         async function cariFrasaTurath(frasa) {
             const out = new Map();
+            const q = encodeURIComponent(frasa);
+            // Semua halaman hasil diminta sekaligus (paralel), lalu digabung sesuai urutan halaman
+            const respons = await Promise.all(Array.from({ length: HALAMAN_CARI_MAKS }, (_, k) =>
+                kitabFetch('https://api.turath.io/search?q=' + q + '&ver=3' + (k > 0 ? '&page=' + (k + 1) : ''))
+                    .catch(e => e)));
             for (let hal = 1; hal <= HALAMAN_CARI_MAKS; hal++) {
-                const r = await kitabFetch('https://api.turath.io/search?q=' + encodeURIComponent(frasa) + '&ver=3'
-                    + (hal > 1 ? '&page=' + hal : ''));
+                const r = respons[hal - 1];
+                if (r instanceof Error) { if (hal === 1) throw r; break; }
                 if (!r.ok) { if (hal === 1) throw new Error('HTTP ' + r.status); break; }
                 const data = (await r.json()).data || [];
                 let baru = 0;
