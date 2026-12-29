@@ -1177,6 +1177,14 @@
                                 <input type="text" id="kitabTitleInput" dir="auto" placeholder="Judul kitab, mis. تفسير التحرير والتنوير" class="flex-1 min-w-0 h-9 px-2.5 rounded-xl app-card border text-xs text-main focus:outline-none focus:ring-2 focus:ring-teal-500">
                                 <button type="button" id="kitabSearchBtn" disabled class="h-9 px-3 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-[11px] font-bold disabled:opacity-40 disabled:pointer-events-none shrink-0">Cari</button>
                             </div>
+                            <div id="kitabModeBox" class="flex items-center gap-1.5">
+                                <span class="text-[10px] font-bold text-dim shrink-0">Sumber teks:</span>
+                                <div class="flex-1 grid grid-cols-2 gap-1 p-1 rounded-xl app-card border">
+                                    <button type="button" id="kitabModeKitabBtn" class="h-8 rounded-lg text-[11px] font-bold text-main">Kitab</button>
+                                    <button type="button" id="kitabModeOcrBtn" class="h-8 rounded-lg text-[11px] font-bold text-main">OCR AI</button>
+                                </div>
+                            </div>
+                            <div id="daftarUnduhan" class="hidden space-y-1.5 max-h-48 overflow-y-auto" aria-live="polite"></div>
                             <div id="kitabCandidates" class="hidden space-y-1.5 max-h-40 overflow-y-auto"></div>
                             <div class="flex items-center justify-between gap-2">
                                 <p class="text-[10px] text-dim leading-snug">Sumber: Turath. Baris awal &amp; akhir isi halaman dicari di seluruh kitab.</p>
@@ -6047,11 +6055,12 @@
             const btn = document.getElementById('kitabSearchBtn');
             if (!badge || !inp || !btn) return;
             inp.value = state.currentBook?.kitabTitle || '';
+            renderModeKitabUi();
             inp.classList.add('hidden');
             btn.disabled = false;
             const src = getBookSource();
             if (src) {
-                badge.textContent = src.hasilCocok ? src.label + ' • ' + src.hasilCocok : src.label;
+                badge.textContent = (src.hasilCocok ? src.label + ' • ' + src.hasilCocok : src.label) + (src.localKey ? ' • terunduh' : '');
                 badge.className = 'min-w-0 truncate px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-600';
             } else {
                 badge.textContent = 'Belum dipilih';
@@ -6504,7 +6513,7 @@
             hasil.forEach(c => {
                 const b = document.createElement('button');
                 b.type = 'button';
-                b.className = 'w-full text-left px-2.5 py-2 rounded-xl app-card border hover:border-teal-500 text-[11px] font-semibold text-main';
+                b.className = 'flex-1 min-w-0 text-left px-2.5 py-2 rounded-xl app-card border hover:border-teal-500 text-[11px] font-semibold text-main';
                 const judul = document.createElement('div');
                 judul.className = 'truncate';
                 judul.textContent = (c.provider === 'shamela' ? 'Shamela: ' : 'Turath: ') + c.name
@@ -6517,7 +6526,15 @@
                     b.appendChild(pv);
                 }
                 b.addEventListener('click', () => pilihKitabDariFrasa(c));
-                box.appendChild(b);
+                const baris = document.createElement('div');
+                baris.className = 'flex items-stretch gap-1.5';
+                const u = document.createElement('button');
+                u.type = 'button';
+                u.className = 'shrink-0 px-2.5 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-[11px] font-bold disabled:opacity-50';
+                u.textContent = 'Unduh kitab';
+                u.addEventListener('click', () => unduhKitabDariKandidat(c, u));
+                baris.append(b, u);
+                box.appendChild(baris);
             });
 
             // Pilihan tetap: kitab tidak ada di sumber -> OCR AI saja
@@ -7052,6 +7069,524 @@
             return { orig: teks, trans: transAkhir, badge: ' • ' + src.label + ' • ' + hal + ' • awal & akhir cocok', model };
         }
 
+// =====================================================================
+        // KITAB TERUNDUH: seluruh halaman kitab diunduh dan disimpan lokal (IndexedDB).
+        // OCR & terjemahan dicocokkan dari salinan lokal itu. Hanya BARIS PERTAMA halaman
+        // yang dicocokkan; baris akhir = kata sebelum baris pertama halaman berikutnya.
+        // =====================================================================
+        const MAKS_HAL_UNDUH = 4000;
+        const UKURAN_UNDUH = 6;
+        const kitabCache = new Map(); // localKey -> { key, nama, halaman: Map(pg -> { t, fn }) }
+
+        const KitabDB = {
+            dbPromise: null,
+            open() {
+                if (!this.dbPromise) {
+                    this.dbPromise = new Promise((resolve, reject) => {
+                        if (!('indexedDB' in window)) return reject(new Error('IndexedDB tidak tersedia'));
+                        const req = indexedDB.open('bacapdf_kitab_v1', 1);
+                        req.onupgradeneeded = () => req.result.createObjectStore('kitab', { keyPath: 'key' });
+                        req.onsuccess = () => resolve(req.result);
+                        req.onerror = () => reject(req.error);
+                    }).catch(e => { this.dbPromise = null; throw e; });
+                }
+                return this.dbPromise;
+            },
+            async get(key) {
+                const db = await this.open();
+                return new Promise((resolve, reject) => {
+                    const req = db.transaction('kitab', 'readonly').objectStore('kitab').get(key);
+                    req.onsuccess = () => resolve(req.result ?? null);
+                    req.onerror = () => reject(req.error);
+                });
+            },
+            async put(rec) {
+                const db = await this.open();
+                return new Promise((resolve, reject) => {
+                    const tx = db.transaction('kitab', 'readwrite');
+                    tx.objectStore('kitab').put(rec);
+                    tx.oncomplete = () => resolve(true);
+                    tx.onerror = () => reject(tx.error);
+                    tx.onabort = () => reject(tx.error || new Error('penyimpanan dibatalkan'));
+                });
+            }
+        };
+
+        function bukaIndeksKitab(rec) {
+            return { key: rec.key, nama: rec.nama, halaman: new Map((rec.halaman || []).map(e => [Number(e.pg), e])) };
+        }
+
+        async function muatKitabLokalAktif() {
+            const key = getBookSource()?.localKey;
+            if (!key) return null;
+            if (kitabCache.has(key)) return kitabCache.get(key);
+            const rec = await KitabDB.get(key);
+            if (!rec) throw new Error('kitab terunduh tidak ada di penyimpanan; unduh ulang dari hasil cari');
+            const indeks = bukaIndeksKitab(rec);
+            kitabCache.set(key, indeks);
+            return indeks;
+        }
+
+        // Teks halaman kitab memuat catatan kaki? (garis pemisah, atau baris diawali penanda (n) di bagian bawah)
+        function adaCatatanTeks(t) {
+            const baris = String(t || '').split('\n');
+            const batas = Math.floor(baris.length * 0.3);
+            return baris.some((b, i) => i >= batas
+                && (/^[ \t]*[-_=*ـ]{3,}[ \t]*$/.test(b) || /^\s*\(\s*[0-9٠-٩]+\s*\)/.test(b)));
+        }
+
+        // ---------- Unduhan bertahap: tiap kelompok halaman langsung disimpan, bisa dijeda & dilanjutkan ----------
+        const UnduhanDB = {
+            dbPromise: null,
+            open() {
+                if (!this.dbPromise) {
+                    this.dbPromise = new Promise((resolve, reject) => {
+                        if (!('indexedDB' in window)) return reject(new Error('IndexedDB tidak tersedia'));
+                        const req = indexedDB.open('bacapdf_unduhan_v1', 1);
+                        req.onupgradeneeded = () => {
+                            req.result.createObjectStore('progres', { keyPath: 'key' });
+                            req.result.createObjectStore('bagian', { keyPath: ['key', 'awal'] });
+                        };
+                        req.onsuccess = () => resolve(req.result);
+                        req.onerror = () => reject(req.error);
+                    }).catch(e => { this.dbPromise = null; throw e; });
+                }
+                return this.dbPromise;
+            },
+            async jalankan(stores, mode, kerja) {
+                const db = await this.open();
+                return new Promise((resolve, reject) => {
+                    const tx = db.transaction(stores, mode);
+                    const req = kerja(tx);
+                    tx.oncomplete = () => resolve(req?.result);
+                    tx.onerror = () => reject(tx.error);
+                    tx.onabort = () => reject(tx.error || new Error('penyimpanan dibatalkan (ruang mungkin penuh)'));
+                });
+            },
+            rentang: key => IDBKeyRange.bound([key, 0], [key, Number.MAX_SAFE_INTEGER]),
+            progres(key) { return this.jalankan('progres', 'readonly', tx => tx.objectStore('progres').get(key)); },
+            semuaProgres() { return this.jalankan('progres', 'readonly', tx => tx.objectStore('progres').getAll()); },
+            bagian(key) { return this.jalankan('bagian', 'readonly', tx => tx.objectStore('bagian').getAll(this.rentang(key))); },
+            // Halaman dan posisi lanjutan disimpan dalam satu transaksi agar selalu selaras
+            simpan(progres, bagian) {
+                return this.jalankan(['progres', 'bagian'], 'readwrite', tx => {
+                    if (bagian) tx.objectStore('bagian').put(bagian);
+                    tx.objectStore('progres').put(progres);
+                });
+            },
+            hapus(key) {
+                return this.jalankan(['progres', 'bagian'], 'readwrite', tx => {
+                    tx.objectStore('bagian').delete(this.rentang(key));
+                    tx.objectStore('progres').delete(key);
+                });
+            }
+        };
+
+        const unduhanAktif = new Map(); // key -> { jeda, progres }
+
+        const persenUnduhan = pr => pr?.total ? Math.min(99, Math.floor((pr.berikut - 1) / pr.total * 100)) : 0;
+
+        // Ambil satu halaman. null = halaman kosong / tidak ada. Gangguan jaringan atau server dilempar
+        // setelah 3 kali coba, supaya tidak dianggap akhir kitab.
+        async function ambilHalamanUnduh(c, n, dalamRentang, tanpaCatatan = false) {
+            for (let coba = 1; ; coba++) {
+                try {
+                    if (c.provider === 'turath') {
+                        const r = await kitabFetch('https://api.turath.io/page?book_id=' + encodeURIComponent(c.bookId) + '&pg=' + n + '&ver=3');
+                        if (!r.ok) {
+                            if (r.status === 404 || r.status === 400 || (r.status === 500 && !dalamRentang)) return null;
+                            throw new Error('Turath HTTP ' + r.status);
+                        }
+                        const t = bersihkanTeksSumber((await r.json()).text);
+                        return t ? { t, fn: adaCatatanTeks(t) } : null;
+                    }
+                    const [body, fn] = await Promise.all([
+                        bukaTeksShamela(c.bookId, n, 'body'),
+                        tanpaCatatan ? { teks: '' } : bukaTeksShamela(c.bookId, n, 'footnotes').catch(() => ({ teks: '' }))
+                    ]);
+                    const t = bersihkanTeksSumber(body.teks);
+                    if (!t) return null;
+                    const catatan = bersihkanTeksSumber(fn.teks);
+                    return { t: catatan ? t + '\n\n' + catatan : t, fn: Boolean(catatan) };
+                } catch (e) {
+                    const gangguan = e.name === 'TypeError' || e.name === 'TimeoutError' || e.name === 'AbortError'
+                        || /HTTP (401|403|408|429|5\d\d)/.test(e.message);
+                    if (!gangguan) return null;
+                    if (coba >= 3) throw e;
+                    await new Promise(r => setTimeout(r, coba * 1500));
+                }
+            }
+        }
+
+        // Perkirakan jumlah halaman (lompat ganda lalu bagi dua) untuk dasar persentase
+        async function perkirakanTotalHalaman(c) {
+            const ada = async n => (await Promise.all([0, 1, 2].map(k => ambilHalamanUnduh(c, n + k, false, true)))).some(Boolean);
+            if (!await ada(1)) throw new Error('tidak ada halaman yang bisa diunduh dari ' + c.name);
+            let bawah = 1, atas = 32;
+            while (atas < MAKS_HAL_UNDUH && await ada(atas)) { bawah = atas; atas *= 2; }
+            atas = Math.min(atas, MAKS_HAL_UNDUH + 1);
+            while (atas - bawah > 1) {
+                const tengah = Math.floor((bawah + atas) / 2);
+                if (await ada(tengah)) bawah = tengah; else atas = tengah;
+            }
+            return Math.min(bawah + 2, MAKS_HAL_UNDUH);
+        }
+
+        // Unduh per kelompok mulai dari posisi terakhir. Mengembalikan null bila dijeda.
+        async function unduhKitabBertahap(c, key, job, onKemajuan) {
+            let pr = await UnduhanDB.progres(key);
+            if (!pr) {
+                onKemajuan(null);
+                const total = await perkirakanTotalHalaman(c);
+                pr = { key, provider: c.provider, bookId: c.bookId, nama: c.name, penulis: c.penulis || '',
+                    total, berikut: 1, jumlah: 0, kosong: 0 };
+                await UnduhanDB.simpan(pr);
+            }
+            job.progres = pr;
+            onKemajuan(pr);
+            const ukuran = c.provider === 'shamela' ? 3 : UKURAN_UNDUH;
+            while (pr.berikut <= MAKS_HAL_UNDUH && (pr.berikut <= pr.total || pr.kosong < 2)) {
+                if (job.jeda) return null;
+                const awal = pr.berikut;
+                const hasil = await Promise.all(Array.from({ length: ukuran }, (_, k) => ambilHalamanUnduh(c, awal + k, awal + k <= pr.total)));
+                const halaman = [];
+                hasil.forEach((h, k) => { if (h) halaman.push({ pg: awal + k, t: h.t, fn: h.fn }); });
+                const baru = { ...pr, berikut: awal + ukuran, jumlah: pr.jumlah + halaman.length,
+                    kosong: halaman.length ? 0 : pr.kosong + 1 };
+                if (halaman.length) baru.total = Math.max(baru.total, halaman[halaman.length - 1].pg);
+                await UnduhanDB.simpan(baru, halaman.length ? { key, awal, halaman } : null);
+                pr = job.progres = baru;
+                onKemajuan(pr);
+            }
+            return (await UnduhanDB.bagian(key)).flatMap(b => b.halaman);
+        }
+
+        // Daftar unduhan yang belum selesai, bisa dilanjutkan tanpa mencari ulang
+        async function renderDaftarUnduhan() {
+            const box = document.getElementById('daftarUnduhan');
+            if (!box) return;
+            let daftar = [];
+            try { daftar = await UnduhanDB.semuaProgres(); } catch (_) { return; }
+            box.innerHTML = '';
+            box.classList.toggle('hidden', !daftar.length);
+            daftar.forEach(pr => {
+                const job = unduhanAktif.get(pr.key);
+                const kini = job?.progres || pr;
+                const persen = persenUnduhan(kini);
+                const el = document.createElement('div');
+                el.className = 'app-card border rounded-xl p-2 space-y-1.5';
+                el.innerHTML = '<div class="flex items-center gap-2 text-[11px] text-main">'
+                    + '<span class="flex-1 min-w-0 truncate font-semibold" dir="auto"></span>'
+                    + '<span class="font-extrabold tabular-nums">' + persen + '%</span></div>'
+                    + '<div class="h-2 rounded-full bg-slate-500/20 overflow-hidden" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + persen + '">'
+                    + '<div class="h-full bg-teal-600" style="width:' + persen + '%"></div></div>'
+                    + '<div class="flex items-center gap-2 text-[10px] text-dim"><span class="flex-1">' + kini.jumlah + ' dari ±' + kini.total + ' halaman tersimpan</span></div>';
+                el.querySelector('span').textContent = kini.nama;
+                const tombol = (teks, aksi) => {
+                    const b = document.createElement('button');
+                    b.type = 'button';
+                    b.className = 'px-2.5 py-1 rounded-lg app-subtle border text-[11px] font-bold text-main';
+                    b.textContent = teks;
+                    b.addEventListener('click', aksi);
+                    el.lastChild.appendChild(b);
+                };
+                const c = { provider: pr.provider, bookId: pr.bookId, name: pr.nama, penulis: pr.penulis };
+                if (job) tombol(job.jeda ? 'Menjeda...' : 'Jeda', () => { job.jeda = true; renderDaftarUnduhan(); });
+                else {
+                    tombol('Lanjutkan', () => unduhKitabDariKandidat(c, document.createElement('button')));
+                    tombol('Hapus', async () => {
+                        if (!confirm('Hapus unduhan ' + pr.nama + ' yang belum selesai?')) return;
+                        await UnduhanDB.hapus(pr.key);
+                        renderDaftarUnduhan();
+                    });
+                }
+                box.appendChild(el);
+            });
+        }
+        document.addEventListener('DOMContentLoaded', renderDaftarUnduhan);
+
+        // Cari satu baris OCR di salinan lokal. Jendela sekitar hint (offset halaman PDF) diperiksa dulu,
+        // lalu seluruh kitab. Hanya halaman >= dari yang dipakai.
+        function cariBarisLokal(kitab, baris, hint = null, dari = 0) {
+            const cek = n => {
+                const e = kitab.halaman.get(n);
+                if (!e || !e.t || n < Math.max(1, dari)) return null;
+                const pos = posisiBarisDalamTeks(baris, e.t);
+                return pos ? { ...pos, pg: n } : null;
+            };
+            if (hint) {
+                let dekat = null;
+                for (const d of [0, 1, -1, 2, -2, 3, -3]) {
+                    const h = cek(hint + d);
+                    if (h && (!dekat || h.skor > dekat.skor)) dekat = h;
+                }
+                if (dekat) return dekat;
+            }
+            let terbaik = null;
+            for (const n of [...kitab.halaman.keys()].sort((a, b) => a - b)) {
+                const h = cek(n);
+                if (h && (!terbaik || h.skor > terbaik.skor)) terbaik = h;
+            }
+            return terbaik;
+        }
+
+        // Teks dari kata startAwal di halaman pgAwal sampai kata akhirEnd di halaman pgAkhir (bisa lintas halaman)
+        function ambilRentangLokal(kitab, pgAwal, startAwal, pgAkhir, akhirEnd) {
+            if (pgAkhir - pgAwal > 12) throw new Error('Rentang halaman terlalu jauh (lebih dari 12 halaman). Tidak diterjemahkan.');
+            const bagian = [];
+            for (let n = pgAwal; n <= pgAkhir; n++) {
+                const e = kitab.halaman.get(n);
+                if (!e) throw new Error('Halaman ' + n + ' tidak ada di kitab terunduh.');
+                const t = teksDariRentang(e.t, n === pgAwal ? startAwal : -1, n === pgAkhir ? akhirEnd : Infinity);
+                if (t) bagian.push(t);
+            }
+            return bagian.join('\n');
+        }
+
+        // Pita atas kanvas gambar halaman (baris pertama ada di sini)
+        async function kanvasAtas(base64Jpg, rasio) {
+            const img = await muatGambarDariBase64(base64Jpg);
+            const w = img.naturalWidth, h = img.naturalHeight;
+            const t = Math.max(1, Math.min(Math.round(h * rasio), h));
+            const c = document.createElement('canvas');
+            c.width = w;
+            c.height = t;
+            const ctx = c.getContext('2d');
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, w, t);
+            ctx.drawImage(img, 0, 0, w, t, 0, 0, w, t);
+            return c;
+        }
+
+        function gabungKanvasVertikal(daftar) {
+            const celah = 16;
+            const c = document.createElement('canvas');
+            c.width = Math.max(...daftar.map(k => k.width));
+            c.height = daftar.reduce((a, k) => a + k.height, 0) + celah * (daftar.length - 1);
+            const ctx = c.getContext('2d');
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, c.width, c.height);
+            let y = 0;
+            daftar.forEach((k, i) => {
+                ctx.drawImage(k, 0, y);
+                y += k.height;
+                if (i < daftar.length - 1) {
+                    ctx.fillStyle = '#888888';
+                    ctx.fillRect(0, y + 6, c.width, 4);
+                    y += celah;
+                }
+            });
+            return c;
+        }
+
+        function kanvasKeBase64(c) { return c.toDataURL('image/jpeg', 0.9).split(',')[1]; }
+
+        const PROMPT_AWAL_SATU = 'Gambar ini adalah potongan atas sebuah halaman kitab. Ambil SATU BARIS PERTAMA ISI UTAMA sebagai "awal".\n'
+            + 'JANGAN ambil judul bab, kepala halaman, nomor halaman (hanya angka), atau catatan kaki (teks kecil yang diawali penanda seperti (1) atau [انظر ...]).\n'
+            + 'Salin persis sesuai tulisan asli termasuk harakat dan rujukan dalam kurung siku. Dilarang menerjemahkan, menambah, atau mengarang.\n'
+            + 'Balas HANYA JSON tanpa teks lain: {"awal": "..."}';
+
+        const PROMPT_AWAL_DUA = 'Gambar ini berisi dua potongan atas halaman kitab. Potongan PERTAMA (atas) adalah halaman sekarang; potongan KEDUA (bawah) adalah halaman sesudahnya.\n'
+            + 'Dari potongan PERTAMA ambil SATU BARIS PERTAMA ISI UTAMA sebagai "awal". Dari potongan KEDUA ambil SATU BARIS PERTAMA ISI UTAMA sebagai "awal_berikut".\n'
+            + 'JANGAN ambil judul bab, kepala halaman, nomor halaman (hanya angka), atau catatan kaki (teks kecil yang diawali penanda seperti (1) atau [انظر ...]).\n'
+            + 'Salin persis sesuai tulisan asli termasuk harakat dan rujukan dalam kurung siku. Dilarang menerjemahkan, menambah, atau mengarang.\n'
+            + 'Balas HANYA JSON tanpa teks lain: {"awal": "...", "awal_berikut": "..."}';
+
+        // Verifikasi saat unduh: baris pertama halaman yang sedang dibuka harus ada di kitab terunduh
+        async function cocokBarisAwalKeKitab(kitab, p) {
+            const canvas = await getPageCanvasForOcr(p);
+            const b64 = canvasToOptimizedJpegDataUrl(canvas, 1568, 0.85).split(',')[1];
+            const atas = await kanvasAtas(b64, 0.20);
+            const raw = await callEzkielyna({
+                base64Image: kanvasKeBase64(gabungKanvasVertikal([atas])),
+                model: getActiveAiModel(), prompt: PROMPT_AWAL_SATU, maxRetries: 1, timeoutMs: 45000
+            });
+            const awal = bersihkanBarisOcr(jsonDariBalasan(raw).awal);
+            if (!awal || !barisIsiYangWajar(awal)) return { awal, m: null };
+            return { awal, m: cariBarisLokal(kitab, awal, null, 0) };
+        }
+
+        // Inti jalur kitab terunduh: OCR baris pertama -> cocokkan di salinan lokal -> ambil teks -> terjemahkan
+        async function terjemahDariKitabLokal({ kitab, base64Image, p, model, adaCatatan, bacaCatatan, lang }) {
+            const src = getBookSource();
+            const adaBerikut = Boolean(p) && p < state.totalPages;
+            let awal, awalBerikut = '', akhirPotongan = '';
+
+            if (p) {
+                // Satu gambar gabungan: baris pertama halaman ini (+ baris pertama halaman berikutnya)
+                const potongan = [await kanvasAtas(base64Image, 0.20)];
+                let prompt = PROMPT_AWAL_SATU;
+                if (adaBerikut) {
+                    const kanvasBerikut = await getPageCanvasForOcr(p + 1);
+                    const b64Berikut = canvasToOptimizedJpegDataUrl(kanvasBerikut, 1568, 0.85).split(',')[1];
+                    potongan.push(await kanvasAtas(b64Berikut, 0.20));
+                    prompt = PROMPT_AWAL_DUA;
+                }
+                const raw = await callEzkielyna({
+                    base64Image: kanvasKeBase64(gabungKanvasVertikal(potongan)),
+                    model, prompt, maxRetries: 1, timeoutMs: 60000
+                });
+                const j = jsonDariBalasan(raw);
+                awal = bersihkanBarisOcr(j.awal);
+                awalBerikut = adaBerikut ? bersihkanBarisOcr(j.awal_berikut) : '';
+            } else {
+                // Potongan bebas (Pilih Area): baris awal & akhir potongan
+                ({ awal, akhir: akhirPotongan } = await bacaBarisAwalAkhir(base64Image, model));
+            }
+
+            if (!awal || !barisIsiYangWajar(awal)) {
+                throw new Error('baris pertama halaman bukan isi kitab ("' + (awal || '') + '"). Tidak diterjemahkan.');
+            }
+            const hint = p && src.offset != null ? p + src.offset : null;
+            const awalM = cariBarisLokal(kitab, awal, hint, 0);
+            if (!awalM) {
+                throw new Error('baris pertama ("' + awal + '") tidak ditemukan di kitab terunduh. Tidak diterjemahkan agar tidak mengarang.');
+            }
+
+            // Akhir rentang: kata sebelum baris pertama halaman berikutnya
+            let pgAkhir = awalM.pg, akhirEnd = Infinity;
+            if (p && adaBerikut) {
+                if (!barisIsiYangWajar(awalBerikut)) throw new Error('baris pertama halaman ' + (p + 1) + ' tidak terbaca OCR. Tidak diterjemahkan.');
+                const berikutM = cariBarisLokal(kitab, awalBerikut, awalM.pg + 1, awalM.pg);
+                if (!berikutM) throw new Error('baris pertama halaman ' + (p + 1) + ' ("' + awalBerikut + '") tidak ditemukan di kitab terunduh. Tidak diterjemahkan.');
+                if (berikutM.start > 0) { pgAkhir = berikutM.pg; akhirEnd = berikutM.start - 1; }
+                else { pgAkhir = berikutM.pg - 1; akhirEnd = Infinity; }
+            } else if (!p) {
+                const akhirM = barisIsiYangWajar(akhirPotongan) ? cariBarisLokal(kitab, akhirPotongan, awalM.pg, awalM.pg) : null;
+                if (!akhirM) throw new Error('baris akhir potongan tidak ditemukan di kitab terunduh. Tidak diterjemahkan.');
+                pgAkhir = akhirM.pg; akhirEnd = akhirM.end;
+            }
+            if (pgAkhir < awalM.pg || (pgAkhir === awalM.pg && akhirEnd < awalM.start)) {
+                throw new Error('baris berikutnya berada sebelum baris pertama. Tidak diterjemahkan.');
+            }
+
+            // Simpan offset halaman PDF -> halaman kitab agar pencarian berikutnya langsung kena
+            if (p) {
+                const selisih = awalM.pg - p;
+                if (src.offset !== selisih) {
+                    src.offset = selisih;
+                    await LibraryDB.saveBook(state.currentBook);
+                }
+            }
+
+            const teksIsi = ambilRentangLokal(kitab, awalM.pg, awalM.start, pgAkhir, akhirEnd);
+            if (!teksIsi.trim()) throw new Error('teks kitab di antara kedua baris kosong.');
+
+            // Catatan kaki: bila kitab terunduh tidak punya catatan untuk halaman ini, OCR AI membaca dari PDF
+            let teks = teksIsi, teksTerjemah = teksIsi, catatanOcr = false, catatanGagal = false;
+            if (adaCatatan && !kitab.halaman.get(awalM.pg)?.fn) {
+                try {
+                    const catatan = await bacaCatatan();
+                    if (catatan) {
+                        teksTerjemah = teksIsi + '\n\n' + catatan;
+                        teks = teksIsi + '\n\n' + TANDA_CATATAN_OCR + '\n' + catatan;
+                        catatanOcr = true;
+                    }
+                } catch (e) {
+                    catatanGagal = true;
+                    console.warn('Catatan kaki tidak terbaca:', e.message);
+                }
+            }
+
+            let trans, modelTerjemah;
+            try {
+                ({ text: trans, model: modelTerjemah } = await callEzkielynaWithFallback({ prompt: promptTerjemahSumber(lang, teksTerjemah) }));
+            } catch (e) {
+                e.tahapTerjemah = true;
+                throw e;
+            }
+            const hal = pgAkhir === awalM.pg ? 'hal ' + awalM.pg : 'hal ' + awalM.pg + '–' + pgAkhir;
+            let transAkhir = trans;
+            if (catatanOcr) transAkhir += '\n\n' + TANDA_CATATAN_OCR_TRANS;
+            if (catatanGagal) transAkhir += '\n\n[Catatan kaki halaman ini tidak terbaca]';
+            return {
+                orig: teks,
+                trans: transAkhir,
+                badge: ' • ' + src.label + ' • ' + hal + ' • baris pertama cocok (kitab terunduh)',
+                model: modelTerjemah
+            };
+        }
+
+        // Tombol Unduh kitab pada hasil cari: unduh (atau pakai salinan yang sudah ada), simpan, lalu cocokkan
+        async function unduhKitabDariKandidat(c, tombol) {
+            if (!state.currentBook) { showToast('Buka kitabnya dulu.', true); return; }
+            const buku = state.currentBook;
+            const key = c.provider + '-' + c.bookId;
+            if (unduhanAktif.has(key)) return;
+            const job = { jeda: false, progres: null };
+            unduhanAktif.set(key, job);
+            const labelAsli = tombol.textContent;
+            tombol.disabled = true;
+            try {
+                let rec = await KitabDB.get(key);
+                if (!rec) {
+                    const halaman = await unduhKitabBertahap(c, key, job, pr => {
+                        tombol.textContent = pr ? persenUnduhan(pr) + '%' : 'Menghitung...';
+                        renderDaftarUnduhan();
+                    });
+                    if (!halaman) {
+                        showToast('Unduhan dijeda di ' + persenUnduhan(job.progres) + '%.');
+                        return;
+                    }
+                    if (!halaman.length) throw new Error('tidak ada halaman yang bisa diunduh dari ' + c.name);
+                    rec = {
+                        key, provider: c.provider, bookId: c.bookId,
+                        nama: c.name, penulis: c.penulis || '',
+                        tanggal: new Date().toISOString(),
+                        halaman
+                    };
+                    await KitabDB.put(rec);
+                    tombol.textContent = '100%';
+                    showToast('Unduhan 100%: ' + c.name);
+                }
+                await UnduhanDB.hapus(key);
+                // Pengguna sudah pindah buku: salinan tetap tersimpan, sumber buku tidak diubah
+                if (state.currentBook !== buku) return;
+                const kitab = bukaIndeksKitab(rec);
+                kitabCache.set(key, kitab);
+
+                const src = {
+                    provider: c.provider, bookId: c.bookId, name: c.name, penulis: c.penulis || '',
+                    label: (c.provider === 'shamela' ? 'Shamela: ' : 'Turath: ') + c.name + (c.penulis ? ' — ' + c.penulis : ''),
+                    localKey: key, jumlahHal: rec.halaman.length
+                };
+                if (hasOpenDocument() && !isTextBookOpen()) {
+                    tombol.textContent = 'Mencocokkan...';
+                    const { m } = await cocokBarisAwalKeKitab(kitab, state.currentPage);
+                    if (!m) {
+                        showToast('Kitab tersimpan, tetapi baris pertama hal ' + state.currentPage + ' tidak ditemukan di dalamnya. Sumber belum dipilih.', true);
+                        return;
+                    }
+                    src.offset = m.pg - state.currentPage;
+                    src.cocok = true;
+                    src.cocokHal = m.pg;
+                    src.hasilCocok = 'Cocok — baris pertama hal ' + state.currentPage + ' • hal ' + m.pg;
+                }
+                state.currentBook.kitabSource = src;
+                await LibraryDB.saveBook(state.currentBook);
+                document.getElementById('kitabCandidates').classList.add('hidden');
+                renderKitabSourceUi();
+                showToast('Kitab terunduh (' + rec.halaman.length + ' hal) dan dipakai: ' + c.name);
+            } catch (e) {
+                showToast('Unduhan terhenti: ' + e.message + (job.progres ? '. ' + persenUnduhan(job.progres) + '% sudah tersimpan, tekan Lanjutkan.' : ''), true);
+            } finally {
+                tombol.disabled = false;
+                tombol.textContent = labelAsli;
+                unduhanAktif.delete(key);
+                renderDaftarUnduhan();
+            }
+        }
+
+        function renderModeKitabUi() {
+            const btnKitab = document.getElementById('kitabModeKitabBtn');
+            const btnOcr = document.getElementById('kitabModeOcrBtn');
+            if (!btnKitab || !btnOcr) return;
+            const ocr = isTanpaKitab();
+            const aktif = 'bg-teal-600 text-white';
+            btnKitab.className = 'h-8 rounded-lg text-[11px] font-bold transition active:scale-95 ' + (ocr ? 'text-main' : aktif);
+            btnOcr.className = 'h-8 rounded-lg text-[11px] font-bold transition active:scale-95 ' + (ocr ? aktif : 'text-main');
+        }
+
         // Dipakai Terjemah Hal, Refresh OCR, dan Pilih Area: OCR AI membaca baris awal & akhir isi halaman
         const TANDA_OCR_APLIKASI = '[HASIL OCR APLIKASI — bukan dari sumber kitab]';
 
@@ -7160,6 +7695,15 @@
             if (!opts.langsungOcr && !tanpaKitab) {
                 try {
                     const adaCatatan = (await cariGarisCatatanPada(base64Image)) >= 0;
+                    const kitabLokal = await muatKitabLokalAktif();
+                    if (kitabLokal) {
+                        const hasilLokal = await terjemahDariKitabLokal({
+                            kitab: kitabLokal, base64Image, p, model, adaCatatan,
+                            bacaCatatan: () => bacaCatatanKaki(base64Image, model),
+                            lang
+                        });
+                        return { orig: hasilLokal.orig, trans: hasilLokal.trans, badge: hasilLokal.badge, model: hasilLokal.model };
+                    }
                     const { awal, akhir } = await bacaBarisAwalAkhir(base64Image, model);
                     const hasil = await terjemahDariSumber({
                         awal, akhir, adaCatatan,
@@ -9590,6 +10134,18 @@ ${numbered}`
         muatProxyKitabUi();
 
         document.getElementById('kitabSearchBtn').addEventListener('click', onKitabSearchClick);
+        document.getElementById('kitabModeOcrBtn').addEventListener('click', () => {
+            if (!state.currentBook) { showToast('Buka buku dulu.', true); return; }
+            pilihKitabSource(KANDIDAT_TANPA_KITAB);
+        });
+        document.getElementById('kitabModeKitabBtn').addEventListener('click', async () => {
+            if (!state.currentBook) return;
+            if (!isTanpaKitab()) return;
+            delete state.currentBook.kitabSource;
+            await LibraryDB.saveBook(state.currentBook);
+            renderKitabSourceUi();
+            showToast('Cari kitab lalu tekan Unduh kitab.');
+        });
         document.getElementById('kitabClearBtn').addEventListener('click', async () => {
             if (!state.currentBook) return;
             delete state.currentBook.kitabSource;
