@@ -5272,7 +5272,7 @@
             return parts.join(' ');
         }
 
-        async function callEzkielyna({ prompt, base64Image = null, maxRetries = 2, model = null }) {
+        async function callEzkielyna({ prompt, base64Image = null, maxRetries = 2, model = null, timeoutMs = 90000 }) {
             let apiKey = (state.customApiKey || '').trim();
             // Jaring pengaman: kalau kolom API Key sudah diisi tetapi state belum tersimpan
             if (!apiKey) {
@@ -5335,6 +5335,7 @@
                 for (let i = 0; i <= maxRetries; i++) {
                     try {
                         const json = await postEzkielynaOnce({
+                            timeoutMs,
                             endpoint: route.endpoint,
                             apiKey,
                             body: bodyPayload,
@@ -5949,12 +5950,44 @@
         const cocokTerbaik = (ocr, o) => teksArab(o).map(t => kitabCocokkan(ocr, t))
             .filter(Boolean).sort((a, b) => b.score - a.score)[0];
 
+        // Verifikasi kecocokan lewat Shamela: cari halaman yang memuat potongan OCR, lalu bandingkan teksnya
+        async function cariShamelaKecocokan(ocr) {
+            const kueri = kitabQueries(ocr).map(kuerishamela).filter(Boolean);
+            if (!kueri.length) return null;
+            const res = await shamelaCall('shamela_find', { keywords: kueri, difficulty: 'easy' });
+            const kandidat = [];
+            const sudah = new Set();
+            for (const tier of (res.layers || [])) {
+                for (const b of (tier.results || [])) {
+                    const kunci = b.book_id + ':' + b.page_id;
+                    if (!b.book_id || !b.page_id || sudah.has(kunci)) continue;
+                    sudah.add(kunci);
+                    kandidat.push(b);
+                }
+            }
+            kitabInfo.hasil += kandidat.length;
+            for (const b of kandidat.slice(0, 5)) {
+                const pg = Number(b.page_id);
+                const ambil = async n => (await bukaTeksShamela(b.book_id, n, 'body').catch(() => ({ teks: '' }))).teks;
+                let teks = await ambil(pg);
+                let m = kitabCocokkan(ocr, teks);
+                if (!m || m.score < 0.7) { // halaman cetak bisa menyeberang ke halaman berikutnya
+                    const [sebelum, sesudah] = await Promise.all([pg > 1 ? ambil(pg - 1) : '', ambil(pg + 1)]);
+                    teks = sebelum + ' ' + teks + ' ' + sesudah;
+                    m = kitabCocokkan(ocr, teks);
+                }
+                kitabInfo.skor = Math.max(kitabInfo.skor, m?.score || 0);
+                if (m && m.score >= 0.7) return { ...m, sumber: `Shamela: ${b.title || ('Kitab #' + b.book_id)}` };
+            }
+            return null;
+        }
+
         async function verifikasiKitab(ocr) {
             const arab = (ocr.match(/[\u0621-\u064A]/g) || []).length;
             const latin = (ocr.match(/[A-Za-z]/g) || []).length;
             if (arab < 30 || latin > arab) return { text: ocr, label: '' }; // bukan kitab Arab
             const laporan = [];
-            for (const [nama, cari] of [['Turath', cariTurath]]) {
+            for (const [nama, cari] of [['Turath', cariTurath], ['Shamela', cariShamelaKecocokan]]) {
                 kitabInfo = { hasil: 0, skor: 0 };
                 try {
                     const m = await cari(ocr);
@@ -6289,6 +6322,156 @@
             showToast('Kitab dipilih: ' + c.name);
         }
 
+        // ---------- Cari kitab: urutan kata baris tengah harus sama persis dengan isi halaman ----------
+        // Normalisasi hanya membuang harakat, tatweel, dan tanda baca. Huruf dan urutan kata tidak diubah.
+        function kataUntukCocok(teks) {
+            return kuerishamela(String(teks || '').replace(/<[^>]+>/g, ' ')).split(/\s+/).filter(Boolean);
+        }
+
+        // Apakah urutan kata baris muncul utuh (berurutan, tanpa sisipan) di dalam teks halaman
+        function mengandungUrutanPersis(teks, kataBaris) {
+            const h = kataUntukCocok(teks), n = kataBaris.length;
+            if (!n || h.length < n) return false;
+            for (let i = 0; i + n <= h.length; i++) {
+                let cocok = true;
+                for (let k = 0; k < n; k++) {
+                    if (h[i + k] !== kataBaris[k]) { cocok = false; break; }
+                }
+                if (cocok) return true;
+            }
+            return false;
+        }
+
+        async function ambilHalamanSearchTurath(frasa, hal) {
+            const r = await kitabFetch('https://api.turath.io/search?q=' + encodeURIComponent(frasa) + '&ver=3'
+                + (hal > 1 ? '&page=' + hal : ''));
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return (await r.json()).data || [];
+        }
+
+        // Semua halaman hasil Turath, tanpa batas jumlah kitab. Diminta per kelompok 4 halaman sampai kelompok berikutnya kosong.
+        async function kumpulkanKandidatTurath(frasa) {
+            const hasil = [], sudah = new Set();
+            const UKURAN_KELOMPOK = 4, MAKS_HALAMAN = 200; // batas pengaman agar tidak berputar tanpa henti
+            for (let awal = 1; awal <= MAKS_HALAMAN; awal += UKURAN_KELOMPOK) {
+                const kelompok = await Promise.all(Array.from({ length: UKURAN_KELOMPOK }, (_, k) =>
+                    ambilHalamanSearchTurath(frasa, awal + k).then(data => ({ data }), e => ({ galat: e }))));
+                let baru = 0;
+                for (let k = 0; k < kelompok.length; k++) {
+                    const { data, galat } = kelompok[k];
+                    if (galat) {
+                        if (awal === 1 && k === 0) throw galat; // halaman pertama gagal = pencarian gagal
+                        continue; // halaman lanjutan gagal: hasil yang sudah ada tetap dipakai
+                    }
+                    for (const h of data) {
+                        const meta = safeParseJson(h.meta);
+                        const pg = Number(meta.page_id) || 0;
+                        const kunci = h.book_id + ':' + pg;
+                        if (!h.book_id || !pg || sudah.has(kunci)) continue;
+                        sudah.add(kunci);
+                        baru++;
+                        hasil.push({
+                            provider: 'turath', bookId: h.book_id,
+                            name: meta.book_name || ('Kitab #' + h.book_id),
+                            penulis: meta.author_name || '', pg
+                        });
+                    }
+                }
+                if (!baru) break;
+            }
+            return hasil;
+        }
+
+        // Semua hasil Shamela (satu panggilan shamela_find)
+        async function kumpulkanKandidatShamela(frasa) {
+            const res = await shamelaCall('shamela_find', { keywords: variasiKueriShamela(frasa), difficulty: 'easy' });
+            const hasil = [], sudah = new Set();
+            for (const tier of (res.layers || [])) {
+                for (const b of (tier.results || [])) {
+                    const pg = Number(b.page_id) || 0;
+                    const kunci = b.book_id + ':' + pg;
+                    if (!b.book_id || !pg || sudah.has(kunci)) continue;
+                    sudah.add(kunci);
+                    hasil.push({
+                        provider: 'shamela', bookId: b.book_id,
+                        name: b.title || ('Kitab #' + b.book_id),
+                        penulis: b.author || '', pg
+                    });
+                }
+            }
+            return hasil;
+        }
+
+        // Teks satu halaman kitab; gagal diambil = kosong
+        async function ambilTeksHalamanKitab(k, n) {
+            try {
+                if (k.provider === 'turath') {
+                    const r = await kitabFetch('https://api.turath.io/page?book_id=' + k.bookId + '&pg=' + n + '&ver=3');
+                    if (!r.ok) return '';
+                    return (await r.json()).text || '';
+                }
+                return (await bukaTeksShamela(k.bookId, n, 'body')).teks || '';
+            } catch (_) {
+                return '';
+            }
+        }
+
+        // Menjalankan fungsi untuk setiap item dengan maksimal `batas` pekerjaan bersamaan
+        async function jalankanBersamaan(items, batas, fn) {
+            const hasil = new Array(items.length);
+            let berikut = 0;
+            const pekerja = Array.from({ length: Math.min(batas, items.length) }, async () => {
+                while (berikut < items.length) {
+                    const i = berikut++;
+                    hasil[i] = await fn(items[i]);
+                }
+            });
+            await Promise.all(pekerja);
+            return hasil;
+        }
+
+        // Satu entri per kitab. Kitab cocok bila halaman hasilnya (atau halaman sebelah/sesudahnya) memuat urutan kata baris persis.
+        async function cekKitabSamaPersis(kandidat, kataBaris, barisAsli) {
+            const perKitab = new Map();
+            for (const c of kandidat) {
+                const kunci = c.provider + ':' + c.bookId;
+                if (!perKitab.has(kunci)) perKitab.set(kunci, { ...c, halaman: [] });
+                perKitab.get(kunci).halaman.push(c.pg);
+            }
+            const cache = new Map();
+            const teksHal = (k, n) => {
+                const kunci = k.provider + ':' + k.bookId + ':' + n;
+                if (!cache.has(kunci)) cache.set(kunci, ambilTeksHalamanKitab(k, n));
+                return cache.get(kunci);
+            };
+            const hasil = await jalankanBersamaan([...perKitab.values()], 6, async k => {
+                for (const pg of [...new Set(k.halaman)]) {
+                    for (const n of [pg, pg - 1, pg + 1]) {
+                        if (n < 1) continue;
+                        if (mengandungUrutanPersis(await teksHal(k, n), kataBaris)) {
+                            return {
+                                provider: k.provider, bookId: k.bookId, name: k.name, penulis: k.penulis,
+                                pg: n, preview: barisAsli.trim()
+                            };
+                        }
+                    }
+                }
+                return null;
+            });
+            return hasil.filter(Boolean);
+        }
+
+        async function cariKitabSamaPersis(frasa, barisAsli, galat) {
+            const kataBaris = kataUntukCocok(barisAsli);
+            const [shamela, turath] = await Promise.all([
+                kumpulkanKandidatShamela(frasa).catch(e => { galat.push('Shamela: ' + e.message); return []; }),
+                kumpulkanKandidatTurath(frasa).catch(e => { galat.push('Turath: ' + e.message); return []; })
+            ]);
+            const cocok = await cekKitabSamaPersis([...shamela, ...turath], kataBaris, barisAsli);
+            // Urutan tampilan: Shamela dulu, lalu Turath
+            return [...cocok.filter(c => c.provider === 'shamela'), ...cocok.filter(c => c.provider === 'turath')];
+        }
+
         async function onKitabSearchClick() {
             if (!state.currentBook) return;
             if (!hasOpenDocument()) { showToast('Buka halaman kitab dulu.', true); return; }
@@ -6296,9 +6479,10 @@
             box.classList.remove('hidden');
             box.innerHTML = '<p class="text-[11px] text-sub py-1">Membaca baris dari halaman ini...</p>';
 
-            let frasa = '';
+            let frasa = '', barisAsli = '';
             try {
-                frasa = frasaUnikDariBaris(await bacaBarisTengahHalaman(state.currentPage));
+                barisAsli = await bacaBarisTengahHalaman(state.currentPage);
+                frasa = frasaUnikDariBaris(barisAsli);
             } catch (e) {
                 box.innerHTML = '<p class="text-[11px] text-rose-600">OCR gagal: ' + escapeHtml(e.message) + '</p>';
                 return;
@@ -6310,13 +6494,7 @@
 
             box.innerHTML = '<p class="text-[11px] text-sub py-1">Mencari "' + escapeHtml(frasa) + '" di Shamela &amp; Turath...</p>';
             const galat = [];
-            const [shamela, turath] = await Promise.all([
-                cariFrasaShamela(frasa).catch(e => { galat.push('Shamela: ' + e.message); return []; }),
-                cariFrasaTurath(frasa).catch(e => { galat.push('Turath: ' + e.message); return []; })
-            ]);
-
-            box.innerHTML = '';
-            const hasil = [...shamela, ...turath];
+            const hasil = await cariKitabSamaPersis(frasa, barisAsli, galat);
             if (!hasil.length) {
                 const p = document.createElement('p');
                 p.className = 'text-[11px] text-rose-600';
@@ -6611,7 +6789,7 @@
 
         async function bacaBarisTengah(base64Jpg, model) {
             const strip = await bentukStripTengah(base64Jpg);
-            const raw = await callEzkielyna({ base64Image: strip, model, prompt: PROMPT_TENGAH });
+            const raw = await callEzkielyna({ base64Image: strip, model, prompt: PROMPT_TENGAH, maxRetries: 1, timeoutMs: 45000 });
             const baris = bersihkanBarisOcr(jsonDariBalasan(raw).baris);
             if (!baris) throw new Error('Baris tengah halaman tidak terbaca oleh OCR.');
             return baris;
