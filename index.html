@@ -7407,10 +7407,16 @@
         }
 
         // Inti jalur kitab terunduh: OCR baris pertama -> cocokkan di salinan lokal -> ambil teks -> terjemahkan
+        function tahapTerjemahan(p, teks) {
+            if (state.isTranslating && p === state.currentPage) document.getElementById('loadingStatusText').textContent = teks;
+        }
+
         async function terjemahDariKitabLokal({ kitab, base64Image, p, model, adaCatatan, bacaCatatan, lang }) {
             const src = getBookSource();
             const adaBerikut = Boolean(p) && p < state.totalPages;
             let awal, awalBerikut = '', akhirPotongan = '';
+            const mulaiOcr = performance.now();
+            tahapTerjemahan(p, 'Langkah 1/2: AI membaca baris pertama halaman...');
 
             if (p) {
                 // Satu gambar gabungan: baris pertama halaman ini (+ baris pertama halaman berikutnya)
@@ -7488,6 +7494,9 @@
                 }
             }
 
+            const lamaOcr = Math.round((performance.now() - mulaiOcr) / 1000);
+            const mulaiTerjemah = performance.now();
+            tahapTerjemahan(p, 'Langkah 2/2: teks kitab ketemu, AI menerjemahkan...');
             let trans, modelTerjemah;
             try {
                 ({ text: trans, model: modelTerjemah } = await callEzkielynaWithFallback({ prompt: promptTerjemahSumber(lang, teksTerjemah) }));
@@ -7502,7 +7511,8 @@
             return {
                 orig: teks,
                 trans: transAkhir,
-                badge: ' • ' + src.label + ' • ' + hal + ' • baris pertama cocok (kitab terunduh)',
+                badge: ' • ' + src.label + ' • ' + hal + ' • baris pertama cocok (kitab terunduh)'
+                    + ' • baca ' + lamaOcr + ' dtk, terjemah ' + Math.round((performance.now() - mulaiTerjemah) / 1000) + ' dtk',
                 model: modelTerjemah
             };
         }
@@ -7987,7 +7997,11 @@
             }
 
             try {
-                const r = await obtainManualTranslation(p, { force });
+                const kerja = obtainManualTranslation(p, { force });
+                // Halaman berikutnya disiapkan bersamaan, tidak menunggu halaman ini selesai
+                queueBackgroundTranslate(p + 1);
+                queueBackgroundTranslate(p + 2);
+                const r = await kerja;
                 setTranslationLoading(false);
                 const resultType = (r.badge && /^Vision OCR/i.test(r.badge)) ? 'ocr' : 'page';
                 showTranslationOutput(r.orig, r.trans, r.badge, null, r.model, { pageNum: p, resultType, scrollToTop: true });
@@ -7995,8 +8009,6 @@
                 setTranslationLoading(false);
                 showToast(`Gagal menerjemahkan: ${err.message}`, true);
             }
-
-            queueBackgroundTranslate(p + 1);
         }
 
         async function translateAdjacentPage(delta) {
