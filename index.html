@@ -3203,12 +3203,117 @@
                 });
                 list.appendChild(btn);
             });
+            const aktif = state.activeCollection === FOLDER_UNDUHAN;
+            const folder = document.createElement('button');
+            folder.className = 'w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs transition '
+                + (aktif ? 'bg-teal-600/15 text-teal-600 font-bold' : 'text-sub hover:bg-black/5 font-semibold');
+            folder.innerHTML = '<span class="flex items-center gap-2 truncate"><i data-lucide="folder-down" class="w-3.5 h-3.5 shrink-0"></i> Kitab Unduhan</span><span class="text-[10px] opacity-75"></span>';
+            folder.addEventListener('click', () => {
+                state.activeCollection = FOLDER_UNDUHAN;
+                document.getElementById('shelfHeaderTitle').textContent = 'Kitab Unduhan';
+                renderCollectionFilters();
+                renderBooksShelf();
+                closeMobileShelfDrawer();
+            });
+            list.appendChild(folder);
+            KitabDB.semua().then(d => { folder.lastElementChild.textContent = d.length; }).catch(() => {});
             lucide.createIcons();
+        }
+
+        // ---------- Folder Kitab Unduhan ----------
+        const FOLDER_UNDUHAN = '__unduhan__';
+
+        async function renderFolderUnduhan() {
+            const container = document.getElementById('booksListContainer');
+            let selesai = [], belum = [];
+            try {
+                [selesai, belum] = await Promise.all([KitabDB.semua(), UnduhanDB.semuaProgres()]);
+            } catch (e) {
+                showToast('Penyimpanan unduhan tidak bisa dibuka: ' + e.message, true);
+            }
+            if (state.activeCollection !== FOLDER_UNDUHAN) return;
+            container.innerHTML = '';
+            const cari = (state.searchQuery || '').toLowerCase();
+            const buat = (tag, kelas, teks) => {
+                const el = document.createElement(tag);
+                el.className = kelas;
+                if (teks) el.textContent = teks;
+                return el;
+            };
+            const kartu = (k, keterangan, tombol) => {
+                const el = buat('div', 'app-card border rounded-2xl p-4 space-y-2');
+                const judul = buat('div', 'text-sm font-bold text-main', k.nama);
+                judul.dir = 'auto';
+                const baris = buat('div', 'flex items-center gap-2');
+                tombol.forEach(([teks, aksi]) => {
+                    const b = buat('button', 'px-3 py-1.5 rounded-xl app-subtle border text-xs font-bold text-main', teks);
+                    b.type = 'button';
+                    b.addEventListener('click', aksi);
+                    baris.appendChild(b);
+                });
+                el.append(judul, buat('div', 'text-[11px] text-sub', keterangan), baris);
+                container.appendChild(el);
+            };
+            for (const [provider, nama] of [['turath', 'Turath'], ['shamela', 'Shamela']]) {
+                const jadi = selesai.filter(k => k.provider === provider && k.nama.toLowerCase().includes(cari));
+                const tunda = belum.filter(k => k.provider === provider && k.nama.toLowerCase().includes(cari)
+                    && !selesai.some(x => x.key === k.key));
+                if (!jadi.length && !tunda.length) continue;
+                container.appendChild(buat('h3', 'text-xs font-extrabold text-sub pt-2', nama));
+                jadi.forEach(k => kartu(k, '100% • ' + k.halaman.length + ' halaman' + (k.penulis ? ' • ' + k.penulis : ''), [
+                    ['Buka', () => bukaKitabUnduhan(k).catch(e => showToast('Gagal membuka: ' + e.message, true))],
+                    ['Hapus', async () => {
+                        if (!confirm('Hapus unduhan ' + k.nama + '? Buku yang memakainya sebagai sumber perlu mengunduh ulang.')) return;
+                        const id = 'unduh-' + k.key;
+                        await LibraryDB.deleteBook(id);
+                        await KitabDB.hapus(k.key);
+                        kitabCache.delete(k.key);
+                        state.books = state.books.filter(b => b.id !== id);
+                        renderCollectionFilters();
+                        renderBooksShelf();
+                    }]
+                ]));
+                tunda.forEach(k => {
+                    const job = unduhanAktif.get(k.key);
+                    const kini = job?.progres || k;
+                    kartu(k, persenUnduhan(kini) + '% • ' + kini.jumlah + ' dari ±' + kini.total + ' halaman', job
+                        ? [['Jeda', () => { job.jeda = true; }]]
+                        : [['Lanjutkan', () => unduhKitabDariKandidat(
+                            { provider: k.provider, bookId: k.bookId, name: k.nama, penulis: k.penulis },
+                            document.createElement('button'), true)]]);
+                });
+            }
+            if (!container.children.length) {
+                container.appendChild(buat('p', 'app-card border rounded-2xl p-6 text-center text-xs text-sub',
+                    'Belum ada kitab unduhan. Buka sebuah buku, cari kitabnya di panel Terjemah, lalu tekan Unduh kitab.'));
+            }
+        }
+
+        // Buka salinan unduhan di pembaca teks. Posisi baca tersimpan karena dicatat sebagai buku.
+        async function bukaKitabUnduhan(rec) {
+            const id = 'unduh-' + rec.key;
+            if (!state.books.some(b => b.id === id)) {
+                const pages = [...rec.halaman].sort((a, b) => a.pg - b.pg)
+                    .map(h => ({ t: h.t, ci: 0, ct: rec.nama }));
+                const buku = {
+                    id, title: rec.nama, format: 'txt',
+                    sizeBytes: new Blob(pages.map(h => h.t)).size,
+                    totalPages: pages.length, currentPage: 1,
+                    thumbUrl: makeGeneratedCoverDataUrl(rec.nama, rec.penulis || '', rec.provider === 'shamela' ? 'Shamela' : 'Turath'),
+                    status: 'reading', favorite: false, collection: 'Umum', direction: 'rtl',
+                    bookmarks: [], updatedAt: Date.now(),
+                    epubPages: pages, epubChapters: [{ title: rec.nama, startPage: 1, pageCount: pages.length }]
+                };
+                await LibraryDB.saveBook(buku);
+                state.books.unshift(buku);
+            }
+            await openBookInReader(id);
         }
 
         function renderBooksShelf() {
             updateShelfCounts();
             const container = document.getElementById('booksListContainer');
+            if (state.activeCollection === FOLDER_UNDUHAN) { renderFolderUnduhan(); return; }
             container.innerHTML = '';
 
             const filtered = state.books.filter(b => {
@@ -7100,6 +7205,23 @@
                     req.onerror = () => reject(req.error);
                 });
             },
+            async semua() {
+                const db = await this.open();
+                return new Promise((resolve, reject) => {
+                    const req = db.transaction('kitab', 'readonly').objectStore('kitab').getAll();
+                    req.onsuccess = () => resolve(req.result || []);
+                    req.onerror = () => reject(req.error);
+                });
+            },
+            async hapus(key) {
+                const db = await this.open();
+                return new Promise((resolve, reject) => {
+                    const tx = db.transaction('kitab', 'readwrite');
+                    tx.objectStore('kitab').delete(key);
+                    tx.oncomplete = () => resolve(true);
+                    tx.onerror = () => reject(tx.error);
+                });
+            },
             async put(rec) {
                 const db = await this.open();
                 return new Promise((resolve, reject) => {
@@ -7263,6 +7385,7 @@
 
         // Daftar unduhan yang belum selesai, bisa dilanjutkan tanpa mencari ulang
         async function renderDaftarUnduhan() {
+            if (state.activeCollection === FOLDER_UNDUHAN) renderCollectionFilters(), renderFolderUnduhan();
             const box = document.getElementById('daftarUnduhan');
             if (!box) return;
             let daftar = [];
@@ -7518,8 +7641,8 @@
         }
 
         // Tombol Unduh kitab pada hasil cari: unduh (atau pakai salinan yang sudah ada), simpan, lalu cocokkan
-        async function unduhKitabDariKandidat(c, tombol) {
-            if (!state.currentBook) { showToast('Buka kitabnya dulu.', true); return; }
+        async function unduhKitabDariKandidat(c, tombol, hanyaSimpan = false) {
+            if (!state.currentBook && !hanyaSimpan) { showToast('Buka kitabnya dulu.', true); return; }
             const buku = state.currentBook;
             const key = c.provider + '-' + c.bookId;
             if (unduhanAktif.has(key)) return;
@@ -7551,7 +7674,7 @@
                 }
                 await UnduhanDB.hapus(key);
                 // Pengguna sudah pindah buku: salinan tetap tersimpan, sumber buku tidak diubah
-                if (state.currentBook !== buku) return;
+                if (hanyaSimpan || state.currentBook !== buku) return;
                 const kitab = bukaIndeksKitab(rec);
                 kitabCache.set(key, kitab);
 
