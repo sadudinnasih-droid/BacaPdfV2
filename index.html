@@ -1163,6 +1163,10 @@
                     </div>
 
                     <div class="flex items-center gap-1.5 shrink-0">
+                        <button id="contReadBtn" type="button" title="Baca Bersambung (gulir vertikal)" aria-label="Baca bersambung" aria-pressed="false" class="w-8 h-8 inline-flex items-center justify-center rounded-xl app-subtle border hover:border-teal-500 text-teal-600 transition active:scale-95 shrink-0">
+                            <i data-lucide="gallery-vertical" class="w-3.5 h-3.5"></i>
+                        </button>
+
                         <button id="ttsSpeakBtn" title="Dengarkan (TTS)" class="relative w-8 h-8 inline-flex items-center justify-center rounded-xl app-subtle border hover:border-teal-500 text-xs font-semibold text-main transition active:scale-95 shrink-0">
                             <i id="ttsIcon" data-lucide="volume-2" class="w-3.5 h-3.5 text-teal-600"></i>
                             <div id="ttsWave" class="hidden absolute inset-0 m-auto w-4 h-3 items-end justify-center gap-0.5 pointer-events-none">
@@ -10040,6 +10044,205 @@ ${numbered}`
         syncFullscreenButtonsUi();
         readingTracker.init();
         initLibrary();
+    </script>
+    <style>
+        #contReadBtn[aria-pressed="true"] { background:#0d9488; border-color:#0d9488; color:#fff; }
+        #contView .cont-page { scroll-margin-top:8px; }
+        #contView .cont-head { display:flex; align-items:center; gap:8px; font-size:11px; font-weight:800; color:#0d9488; padding:4px 0 8px; }
+        #contView .cont-head::after { content:""; flex:1; border-top:1px solid currentColor; opacity:.3; }
+        #contView p { margin:0 0 .85em; }
+        #contSentinel { min-height:56px; display:flex; align-items:center; justify-content:center; font-size:12px; font-weight:600; opacity:.8; }
+    </style>
+    <script>
+    /* ===== BACA BERSAMBUNG (gulir vertikal antarhalaman) ===== */
+    (function initContinuousReading() {
+        const KEY = 'bacapdf_continuous_read';
+        const $ = (id) => document.getElementById(id);
+        const area = $('translateScrollArea');
+        const btn = $('contReadBtn');
+        const view = document.createElement('div');
+        view.id = 'contView';
+        view.className = 'hidden space-y-4';
+        const sentinel = document.createElement('div');
+        sentinel.id = 'contSentinel';
+        $('translationContentWrapper').appendChild(view);
+
+        let wanted = localStorage.getItem(KEY) === '1';
+        let active = false, busy = false, failed = false, gen = 0, next = 1;
+        const results = new Map();
+
+        const origTranslate = translateCurrentActivePage;
+        const origOutput = showTranslationOutput;
+        const origLoading = setTranslationLoading;
+        const origViewMode = applyResultViewMode;
+        const origOpenBook = openBookInReader;
+
+        const setPressed = (v) => btn.setAttribute('aria-pressed', v ? 'true' : 'false');
+        setPressed(wanted);
+
+        function paragraphs(text, cls) {
+            return String(text || '').split(/\n+/).filter(x => x.trim())
+                .map(x => `<p dir="${isArabicText(x) ? 'rtl' : 'ltr'}" class="reading-typography-target ${cls}">${escapeHtml(x)}</p>`).join('');
+        }
+
+        function bodyHtml(r) {
+            if (state.isOcrOnlyMode) return paragraphs(r.orig, 'text-main');
+            if (!state.isCompareMode) return paragraphs(r.trans, 'text-main cont-speak');
+            const o = String(r.orig || '').split(/\n+/).filter(x => x.trim());
+            const t = String(r.trans || '').split(/\n+/).filter(x => x.trim());
+            let html = '';
+            for (let i = 0; i < Math.max(o.length, t.length); i++) {
+                html += paragraphs(o[i], 'text-sub') + paragraphs(t[i], 'text-main cont-speak');
+            }
+            return html;
+        }
+
+        function pageEl(p) { return view.querySelector(`.cont-page[data-cont="${p}"]`); }
+
+        function paint(p) {
+            const el = pageEl(p), r = results.get(p);
+            if (el && r) el.querySelector('.cont-body').innerHTML = bodyHtml(r);
+        }
+
+        function isNear() {
+            const a = area.getBoundingClientRect(), s = sentinel.getBoundingClientRect();
+            return a.height > 0 && s.top < a.bottom + 300;
+        }
+
+        async function loadNext() {
+            if (!active || busy || failed || next > state.totalPages || !hasOpenDocument()) return;
+            const p = next, my = gen;
+            busy = true;
+            sentinel.textContent = `Menerjemahkan Hal ${p}…`;
+            try {
+                const r = await obtainManualTranslation(p);
+                if (my !== gen) return;
+                results.set(p, r);
+                const el = document.createElement('section');
+                el.className = 'cont-page app-card border rounded-2xl p-3.5';
+                el.dataset.cont = p;
+                el.innerHTML = `<div class="cont-head">Hal ${p}</div><div class="cont-body"></div>`;
+                view.insertBefore(el, sentinel);
+                paint(p);
+                next = p + 1;
+                sentinel.textContent = next > state.totalPages ? 'Akhir buku' : '';
+            } catch (err) {
+                if (my !== gen) return;
+                failed = true;
+                sentinel.innerHTML = `<button type="button" class="px-3 py-2 rounded-xl border app-subtle">Gagal memuat Hal ${p}. Coba lagi</button>`;
+                sentinel.firstChild.onclick = () => { failed = false; loadNext(); };
+                showToast(`Gagal menerjemahkan: ${err.message}`, true);
+            } finally {
+                if (my === gen) {
+                    busy = false;
+                    requestAnimationFrame(() => { if (my === gen && isNear()) loadNext(); });
+                }
+            }
+        }
+
+        function start(page = state.currentPage) {
+            if (!hasOpenDocument()) return;
+            ttsStopWordSession();
+            gen++;
+            active = true; busy = false; failed = false; next = page;
+            results.clear();
+            view.innerHTML = '';
+            view.appendChild(sentinel);
+            sentinel.textContent = '';
+            state.autoPrefetch = true;
+            openCompanionDrawer('translate');
+            ['translationEmptyState', 'translationLoadingState', 'translationResultCard'].forEach(id => $(id).classList.add('hidden'));
+            view.classList.remove('hidden');
+            area.scrollTop = 0;
+            loadNext();
+        }
+
+        function stop() {
+            if (!active) return;
+            gen++;
+            active = false; busy = false;
+            view.classList.add('hidden');
+            view.innerHTML = '';
+        }
+
+        /* Halaman yang sedang terbaca di bagian atas panel */
+        function visiblePage() {
+            const top = area.getBoundingClientRect().top + 80;
+            let found = null;
+            view.querySelectorAll('.cont-page').forEach(el => {
+                if (found === null || el.getBoundingClientRect().top <= top) found = Number(el.dataset.cont);
+            });
+            return found;
+        }
+
+        let timer = null;
+        area.addEventListener('scroll', () => {
+            if (!active) return;
+            if (isNear()) loadNext();
+            clearTimeout(timer);
+            timer = setTimeout(() => {
+                const p = active && visiblePage();
+                if (p && p !== state.currentPage) jumpToPage(p, false);
+            }, 250);
+        }, { passive: true });
+        new IntersectionObserver((entries) => {
+            if (entries[0].isIntersecting) loadNext();
+        }, { root: area, rootMargin: '300px' }).observe(sentinel);
+
+        /* Sambungkan dengan fungsi yang sudah ada */
+        translateCurrentActivePage = async function (opts = {}) {
+            if (!wanted || !hasOpenDocument()) return origTranslate(opts);
+            setPressed(true);
+            const p = state.currentPage;
+            if (opts?.force === true) await obtainManualTranslation(p, { force: true }).catch(() => {});
+            start(p);
+        };
+        /* Hasil lain (ringkasan, pilih area, seleksi) kembali ke tampilan satu halaman */
+        showTranslationOutput = function (...args) { stop(); setPressed(false); return origOutput(...args); };
+        setTranslationLoading = function (loading, label) { if (loading) { stop(); setPressed(false); } return origLoading(loading, label); };
+        applyResultViewMode = function () { origViewMode(); if (active) results.forEach((_, p) => paint(p)); };
+        openBookInReader = async function (id) { stop(); setPressed(wanted); return origOpenBook(id); };
+
+        $('targetLangSelect').addEventListener('change', () => { if (active) start(visiblePage() || state.currentPage); });
+
+        btn.addEventListener('click', () => {
+            wanted = !active;
+            localStorage.setItem(KEY, wanted ? '1' : '0');
+            setPressed(wanted);
+            if (!hasOpenDocument()) return showToast('Buka buku terlebih dahulu.', true);
+            const p = active ? (visiblePage() || state.currentPage) : state.currentPage;
+            if (wanted) {
+                start(p);
+                showToast('Baca bersambung aktif. Gulir ke bawah untuk halaman berikutnya.');
+            } else {
+                stop();
+                jumpToPage(p, false).then(() => origTranslate());
+            }
+        });
+
+        /* Saat bersambung, tombol suara & salin memakai halaman yang sedang terlihat */
+        document.addEventListener('click', (e) => {
+            if (!active) return;
+            const hit = e.target.closest('#ttsSpeakBtn, #refreshTranslateBtn');
+            if (!hit) return;
+            e.stopPropagation();
+            const p = visiblePage();
+            if (!p) return;
+            if (hit.id === 'ttsSpeakBtn') {
+                if (ttsWordSession || isTtsPlaying()) return ttsStopWordSession();
+                const roots = Array.from(pageEl(p).querySelectorAll(state.isOcrOnlyMode ? '.cont-body p' : '.cont-speak'));
+                if (roots.length) ttsStartWordSession(roots, { autoAdvance: false, page: p });
+            } else {
+                const my = gen;
+                showToast(`Menerjemahkan ulang Hal ${p}…`);
+                obtainManualTranslation(p, { force: true })
+                    .then(r => { if (my === gen) { results.set(p, r); paint(p); } })
+                    .catch(err => showToast(`Gagal: ${err.message}`, true));
+            }
+        }, true);
+
+        lucide.createIcons();
+    })();
     </script>
 </body>
 </html>
