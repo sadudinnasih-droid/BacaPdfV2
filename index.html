@@ -7324,7 +7324,11 @@
                     }
                     const [body, fn] = await Promise.all([
                         bukaTeksShamela(c.bookId, n, 'body'),
-                        tanpaCatatan ? { teks: '' } : bukaTeksShamela(c.bookId, n, 'footnotes').catch(() => ({ teks: '' }))
+                        tanpaCatatan ? { teks: '' } : bukaTeksShamela(c.bookId, n, 'footnotes').catch(e => {
+                            // Kena batas / server terganggu: jangan diam-diam menyimpan halaman tanpa catatan kaki
+                            if (/429|rate_limited|HTTP 5\d\d/.test(e.message) || e.name === 'TypeError') throw e;
+                            return { teks: '' };
+                        })
                     ]);
                     const t = bersihkanTeksSumber(body.teks);
                     if (!t) return null;
@@ -7333,6 +7337,7 @@
                 } catch (e) {
                     const gangguan = e.name === 'TypeError' || e.name === 'TimeoutError' || e.name === 'AbortError'
                         || /HTTP (401|403|408|429|5\d\d)/.test(e.message);
+                    if (/429|rate_limited/.test(e.message)) throw e; // ditunggu oleh tungguBatas
                     if (!gangguan) return null;
                     if (coba >= 3) throw e;
                     await new Promise(r => setTimeout(r, coba * 1500));
@@ -7340,9 +7345,37 @@
             }
         }
 
+        // Server membatasi permintaan: tunggu sesuai permintaannya, lalu ulangi. Mengembalikan null bila dijeda.
+        async function tungguBatas(job, onKemajuan, kerja) {
+            for (let kali = 1; ; kali++) {
+                try {
+                    return await kerja();
+                } catch (e) {
+                    if (!/429|rate_limited/.test(e.message) || kali > 10) throw e;
+                    job.jarak = Math.min((job.jarak || 0) + 1500, 10000); // perlambat permintaan berikutnya
+                    let sisa = Number((e.message.match(/retry_after_seconds\D*(\d+)/) || [])[1]) || 60;
+                    for (; sisa > 0 && !job.jeda; sisa--) {
+                        job.tunggu = sisa;
+                        if (sisa % 5 === 0) onKemajuan(job.progres);
+                        await new Promise(r => setTimeout(r, 1000));
+                    }
+                    job.tunggu = 0;
+                    onKemajuan(job.progres);
+                    if (job.jeda) return null;
+                }
+            }
+        }
+
         // Perkirakan jumlah halaman (lompat ganda lalu bagi dua) untuk dasar persentase
-        async function perkirakanTotalHalaman(c) {
-            const ada = async n => (await Promise.all([0, 1, 2].map(k => ambilHalamanUnduh(c, n + k, false, true)))).some(Boolean);
+        async function perkirakanTotalHalaman(c, job, onKemajuan) {
+            const ada = async n => {
+                for (let k = 0; k < 3; k++) {
+                    const h = await tungguBatas(job, onKemajuan, () => ambilHalamanUnduh(c, n + k, false, true));
+                    if (job.jeda) throw new Error('dijeda saat menghitung halaman');
+                    if (h) return true;
+                }
+                return false;
+            };
             if (!await ada(1)) throw new Error('tidak ada halaman yang bisa diunduh dari ' + c.name);
             let bawah = 1, atas = 32;
             while (atas < MAKS_HAL_UNDUH && await ada(atas)) { bawah = atas; atas *= 2; }
@@ -7359,18 +7392,21 @@
             let pr = await UnduhanDB.progres(key);
             if (!pr) {
                 onKemajuan(null);
-                const total = await perkirakanTotalHalaman(c);
+                const total = await perkirakanTotalHalaman(c, job, onKemajuan);
                 pr = { key, provider: c.provider, bookId: c.bookId, nama: c.name, penulis: c.penulis || '',
                     total, berikut: 1, jumlah: 0, kosong: 0 };
                 await UnduhanDB.simpan(pr);
             }
             job.progres = pr;
             onKemajuan(pr);
-            const ukuran = c.provider === 'shamela' ? 3 : UKURAN_UNDUH;
+            const ukuran = c.provider === 'shamela' ? 1 : UKURAN_UNDUH;
+            job.jarak = c.provider === 'shamela' ? 1500 : 0;
             while (pr.berikut <= MAKS_HAL_UNDUH && (pr.berikut <= pr.total || pr.kosong < 2)) {
                 if (job.jeda) return null;
                 const awal = pr.berikut;
-                const hasil = await Promise.all(Array.from({ length: ukuran }, (_, k) => ambilHalamanUnduh(c, awal + k, awal + k <= pr.total)));
+                const hasil = await tungguBatas(job, onKemajuan, () => Promise.all(Array.from({ length: ukuran },
+                    (_, k) => ambilHalamanUnduh(c, awal + k, awal + k <= pr.total))));
+                if (!hasil) return null;
                 const halaman = [];
                 hasil.forEach((h, k) => { if (h) halaman.push({ pg: awal + k, t: h.t, fn: h.fn }); });
                 const baru = { ...pr, berikut: awal + ukuran, jumlah: pr.jumlah + halaman.length,
@@ -7379,6 +7415,7 @@
                 await UnduhanDB.simpan(baru, halaman.length ? { key, awal, halaman } : null);
                 pr = job.progres = baru;
                 onKemajuan(pr);
+                if (job.jarak) await new Promise(r => setTimeout(r, job.jarak));
             }
             return (await UnduhanDB.bagian(key)).flatMap(b => b.halaman);
         }
@@ -7403,7 +7440,7 @@
                     + '<span class="font-extrabold tabular-nums">' + persen + '%</span></div>'
                     + '<div class="h-2 rounded-full bg-slate-500/20 overflow-hidden" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + persen + '">'
                     + '<div class="h-full bg-teal-600" style="width:' + persen + '%"></div></div>'
-                    + '<div class="flex items-center gap-2 text-[10px] text-dim"><span class="flex-1">' + kini.jumlah + ' dari ±' + kini.total + ' halaman tersimpan</span></div>';
+                    + '<div class="flex items-center gap-2 text-[10px] text-dim"><span class="flex-1">' + kini.jumlah + ' dari ±' + kini.total + ' halaman tersimpan' + (job?.tunggu ? ' • batas server, lanjut otomatis ' + job.tunggu + ' dtk lagi' : '') + '</span></div>';
                 el.querySelector('span').textContent = kini.nama;
                 const tombol = (teks, aksi) => {
                     const b = document.createElement('button');
@@ -7654,7 +7691,7 @@
                 let rec = await KitabDB.get(key);
                 if (!rec) {
                     const halaman = await unduhKitabBertahap(c, key, job, pr => {
-                        tombol.textContent = pr ? persenUnduhan(pr) + '%' : 'Menghitung...';
+                        tombol.textContent = job.tunggu ? 'Tunggu ' + job.tunggu + ' dtk' : pr ? persenUnduhan(pr) + '%' : 'Menghitung...';
                         renderDaftarUnduhan();
                     });
                     if (!halaman) {
