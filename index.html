@@ -697,7 +697,10 @@
 
         #toggleEinkBtn{display:none!important}
         .epub-page-text{padding-left:var(--margin-main,20px)!important;padding-right:var(--margin-main,20px)!important}
-        #cleanResultView,#compareResultView{padding-left:var(--margin-trans,6px);padding-right:var(--margin-trans,6px)}
+        #translateScrollArea{padding-left:8px!important;padding-right:8px!important}
+        #translationResultCard,#contView .cont-page{padding-left:0!important;padding-right:0!important}
+        #translationResultCard>*,#contView .cont-head{padding-left:12px;padding-right:12px}
+        #cleanResultView,#compareResultView,#ocrOnlyResultView,#contView .cont-body{padding-left:var(--margin-main,20px)!important;padding-right:var(--margin-main,20px)!important}
         #marginPanel{position:fixed;right:8px;top:calc(56px + var(--safe-top));z-index:60;width:250px}
         #marginPanel button{flex:1;height:44px;border-radius:10px;border:2px solid var(--border-color);display:flex;align-items:center;justify-content:center}
         #marginPanel button.on{border-color:var(--accent)}
@@ -2918,7 +2921,9 @@
             }
 
             if (typeof hasOpenDocument === 'function' && hasOpenDocument()) {
-                const targetFlip = state.isEinkMode ? 'horizontal' : 'vertical';
+                if (state.isEinkMode && notify) localStorage.setItem('bacapdf_flip_before_eink', state.readerSettings.pageFlipping);
+                const targetFlip = state.isEinkMode ? 'horizontal'
+                    : (notify ? localStorage.getItem('bacapdf_flip_before_eink') || 'vertical' : state.readerSettings.pageFlipping);
                 if (state.readerSettings.pageFlipping !== targetFlip) {
                     state.readerSettings.pageFlipping = targetFlip;
                     const flipSel = document.getElementById('setPageFlipping');
@@ -4287,13 +4292,55 @@
         }
 
         // Bangun ulang tampilan tanpa kehilangan halaman yang sedang dibaca.
+        const pageScrollMemory = new Map(); // posisi gulir tiap halaman (mode horisontal)
+
         async function rebuildReaderPages() {
             const keep = state.currentPage;
-            await buildReaderPages();
-            if (state.readerSettings.pageFlipping !== 'vertical') return;
-            const slot = document.querySelector(`.pdf-page-slot[data-page="${keep}"]`);
-            if (slot) slot.scrollIntoView({ behavior: 'auto', block: 'start' });
-            if (state.currentPage !== keep) await setCurrentPage(keep);
+            const vp = document.getElementById('pdfReaderViewport');
+            const container = document.getElementById('pagesRenderContainer');
+            const slotOf = (p) => container.querySelector(`.pdf-page-slot[data-page="${p}"]`);
+            const offsetOf = (el) => el.getBoundingClientRect().top - vp.getBoundingClientRect().top + vp.scrollTop;
+            const memKey = (p) => `${state.currentBook?.id}:${p}`;
+
+            if (container.dataset.flip === 'horizontal') {
+                container.querySelectorAll('.pdf-page-slot').forEach(el => pageScrollMemory.set(memKey(el.dataset.page), vp.scrollTop));
+            }
+            // Posisi relatif di dalam halaman aktif, agar ganti mode tidak menggeser bacaan
+            const old = slotOf(keep);
+            const ratio = old && old.offsetHeight ? Math.max(0, vp.scrollTop - offsetOf(old)) / old.offsetHeight : null;
+
+            state.rebuildLock = (state.rebuildLock || 0) + 1;
+            vp.style.scrollBehavior = 'auto';
+            try {
+                await buildReaderPages();
+                if (state.readerSettings.pageFlipping === 'horizontal') {
+                    const slot = slotOf(keep);
+                    vp.scrollTop = ratio !== null && slot
+                        ? (ratio > 0 ? offsetOf(slot) + ratio * slot.offsetHeight : 0)
+                        : (pageScrollMemory.get(memKey(keep)) || 0);
+                } else {
+                    // Isi halaman sekitar dulu supaya tingginya tidak berubah setelah digulir
+                    for (let p = Math.max(1, keep - 3); p <= Math.min(state.totalPages, keep + 2); p++) {
+                        const el = slotOf(p);
+                        if (!el) continue;
+                        if (isTextFormat(state.docFormat)) renderTextPageSlot(p, el);
+                        else await renderSinglePageSlot(p, el);
+                    }
+                    const place = () => {
+                        const slot = slotOf(keep);
+                        if (slot) vp.scrollTop = offsetOf(slot) + (ratio || 0) * slot.offsetHeight;
+                    };
+                    place();
+                    await new Promise(r => setTimeout(r, 120));
+                    place();
+                }
+                if (state.currentPage !== keep) await setCurrentPage(keep);
+            } finally {
+                setTimeout(() => {
+                    state.rebuildLock--;
+                    if (!state.rebuildLock) vp.style.scrollBehavior = '';
+                }, 200);
+            }
         }
 
         async function buildReaderPages() {
@@ -4317,6 +4364,7 @@
 
             const isHoriz = state.readerSettings.pageFlipping === 'horizontal';
             horizOverlay.classList.toggle('hidden', !isHoriz);
+            container.dataset.flip = state.readerSettings.pageFlipping;
 
             const firstPage = await state.pdfDoc.getPage(1);
             const baseVp = firstPage.getViewport({ scale: state.readerSettings.scale });
@@ -4400,6 +4448,7 @@
 
             const isHoriz = state.readerSettings.pageFlipping === 'horizontal';
             horizOverlay.classList.toggle('hidden', !isHoriz);
+            container.dataset.flip = state.readerSettings.pageFlipping;
 
             if (isHoriz) {
                 const pagesToShow = [];
@@ -4561,6 +4610,7 @@
         }
 
         document.getElementById('pdfReaderViewport').addEventListener('scroll', () => {
+            if (state.rebuildLock) return;
             if (!hasOpenDocument() || state.readerSettings.pageFlipping !== 'vertical') return;
             const slots = document.querySelectorAll('.pdf-page-slot');
             const vpRect = document.getElementById('pdfReaderViewport').getBoundingClientRect();
@@ -8455,14 +8505,14 @@ ${numbered}`
 
         // Panel margin teks utama & terjemahan
         (function initMarginPanel() {
-            const px = { main: [6, 20, 40], trans: [0, 6, 26] };
+            const px = { main: [6, 20, 40] };
             const read = key => { const v = Number(localStorage.getItem('bacapdf_margin_' + key) ?? 1); return v >= 0 && v <= 2 ? v : 1; };
             const panel = document.createElement('div');
             panel.id = 'marginPanel';
             panel.className = 'hidden app-card border rounded-2xl shadow-xl p-3 space-y-3 text-main';
             document.body.appendChild(panel);
             const render = () => {
-                panel.innerHTML = [['main', 'Margin Teks Utama'], ['trans', 'Margin Terjemahan']].map(([key, title]) => {
+                panel.innerHTML = [['main', 'Margin Teks & Terjemahan']].map(([key, title]) => {
                     document.documentElement.style.setProperty('--margin-' + key, px[key][read(key)] + 'px');
                     return `<div><div class="text-xs font-bold mb-1.5">${title}</div><div class="flex gap-2">${[34, 26, 16].map((w, n) =>
                         `<button type="button" data-key="${key}" data-n="${n}" aria-label="${['Sempit', 'Sedang', 'Lebar'][n]}" class="${read(key) === n ? 'on' : ''}"><span style="width:${w}px"></span></button>`).join('')}</div></div>`;
