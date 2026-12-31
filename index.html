@@ -4203,6 +4203,7 @@
             book.updatedAt = Date.now();
             if (book.status === 'toread') book.status = 'reading';
             await LibraryDB.saveBook(book);
+            localStorage.setItem('bacapdf_last_book', String(book.id));
 
             document.getElementById('libraryView').classList.add('hidden');
             document.getElementById('readerView').classList.remove('hidden');
@@ -5574,7 +5575,35 @@
             document.getElementById('toggleCompareBtn')?.setAttribute('data-active', cmp ? 'true' : 'false');
         }
 
+        /* Dipakai mode halaman DAN Baca Bersambung supaya format teksnya sama persis */
+        function buildResultViews(original, translated) {
+            original = buangTandaOcr(original);
+            translated = buangTandaOcr(translated);
+            const dirOf = (x) => isArabicText(x) ? 'rtl' : 'ltr';
+            const splitParas = (text) => {
+                let parts = String(text || '').split(/\n\s*\n+/).map(x => x.trim()).filter(Boolean);
+                if (parts.length <= 1) parts = String(text || '').split(/\n+/).map(x => x.trim()).filter(Boolean);
+                return parts;
+            };
+            const trDir = dirOf(String(translated || ''));
+            const clean = String(translated || '').split(/\n+/).filter(Boolean)
+                .map(p => `<p class="tts-translate-text" dir="${trDir}">${escapeHtml(p)}</p>`).join('');
+            const origParas = splitParas(original);
+            const transParas = splitParas(translated);
+            let compare = '';
+            for (let i = 0; i < Math.max(origParas.length, transParas.length); i++) {
+                const o = origParas[i] || '';
+                const t = transParas[i] || '';
+                if (o) compare += `<p dir="${dirOf(o)}" class="reading-typography-target text-sub">${escapeHtml(o)}</p>`;
+                if (t) compare += `<div dir="${dirOf(t)}" data-dir="${dirOf(t)}" class="compare-trans-block"><p dir="${dirOf(t)}" class="reading-typography-target text-main tts-translate-text">${escapeHtml(t)}</p></div>`;
+            }
+            const ocr = origParas.map(o => `<p dir="${dirOf(o)}" class="reading-typography-target text-main">${escapeHtml(o)}</p>`).join('');
+            return { clean, compare, ocr };
+        }
+
         function showTranslationOutput(original, translated, badgeText, previewImg = null, modelUsed = null, options = {}) {
+            original = buangTandaOcr(original);
+            translated = buangTandaOcr(translated);
             state.lastOriginalText = original;
             state.lastTranslatedText = translated;
             state.lastResultPage = options.pageNum ?? state.currentPage;
@@ -5604,37 +5633,10 @@
                 prevWrap.classList.add('hidden');
             }
 
-            const isArTrans = isArabicText(translated);
-
-            document.getElementById('cleanResultView').innerHTML = translated
-                .split(/\n+/).filter(Boolean)
-                .map(p => `<p class="tts-translate-text" dir="${isArTrans ? 'rtl' : 'ltr'}">${escapeHtml(p)}</p>`)
-                .join('');
-
-            const splitParas = (text) => {
-                let parts = String(text || '').split(/\n\s*\n+/).map(x => x.trim()).filter(Boolean);
-                if (parts.length <= 1) parts = String(text || '').split(/\n+/).map(x => x.trim()).filter(Boolean);
-                return parts;
-            };
-            const origParas = splitParas(original);
-            const transParas = splitParas(translated);
-            let compareHtml = '';
-            const pairCount = Math.max(origParas.length, transParas.length);
-            for (let i = 0; i < pairCount; i++) {
-                const o = origParas[i] || '';
-                const t = transParas[i] || '';
-                if (o) {
-                    compareHtml += `<p dir="${isArabicText(o) ? 'rtl' : 'ltr'}" class="reading-typography-target text-sub">${escapeHtml(o)}</p>`;
-                }
-                if (t) {
-                    const tDir = isArabicText(t) ? 'rtl' : 'ltr';
-                    compareHtml += `<div dir="${tDir}" data-dir="${tDir}" class="compare-trans-block"><p dir="${tDir}" class="reading-typography-target text-main tts-translate-text">${escapeHtml(t)}</p></div>`;
-                }
-            }
-            document.getElementById('compareResultView').innerHTML = compareHtml;
-            document.getElementById('ocrOnlyResultView').innerHTML = origParas
-                .map(o => `<p dir="${isArabicText(o) ? 'rtl' : 'ltr'}" class="reading-typography-target text-main">${escapeHtml(o)}</p>`)
-                .join('');
+            const views = buildResultViews(original, translated);
+            document.getElementById('cleanResultView').innerHTML = views.clean;
+            document.getElementById('compareResultView').innerHTML = views.compare;
+            document.getElementById('ocrOnlyResultView').innerHTML = views.ocr;
 
             applyResultViewMode();
             updateFlagUiState(state.lastResultPage);
@@ -5956,41 +5958,70 @@
         };
 
         function manualCacheKey(p, lang) {
-            return `manual2|${state.currentBook?.id || 'doc'}:${p}:${lang}`;
+            return `manual3|${state.currentBook?.id || 'doc'}:${p}:${lang}`;
         }
 
         // Dipakai Terjemah Hal, Refresh OCR, dan Pilih Area: OCR AI membaca baris awal & akhir isi halaman
         const TANDA_OCR_APLIKASI = '[HASIL OCR AI]';
+        const buangTandaOcr = (t) => String(t || '').split(TANDA_OCR_APLIKASI).join('').trim();
+
+        // Gabungkan baris cetak menjadi paragraf utuh
+        function rapikanParagraf(teks) {
+            if (!isArabicText(teks)) return teks;
+            const h = '[\\u064B-\\u0652]*';
+            const kata = (w) => w.split('').join(h) + h;
+            const awal = new RegExp(`^(\\*|\\(\\s*[0-9٠-٩]+\\s*\\)|${kata('قلت')}\\s*:|${kata('مثال')}\\s)`);
+            const akhir = new RegExp(`${kata('انتهى')}\\s*\\.?$`);
+            const hasil = [];
+            let putus = true;
+            for (const mentah of String(teks).split('\n')) {
+                const baris = mentah.trim();
+                if (!baris) { putus = true; continue; }
+                const sebelum = hasil[hasil.length - 1] || '';
+                // Baris pengantar berakhiran ":" tetap menyatu dengan isinya
+                if (!sebelum || ((putus || awal.test(baris)) && !/:$/.test(sebelum))) hasil.push(baris);
+                else hasil[hasil.length - 1] += ' ' + baris;
+                putus = akhir.test(baris);
+            }
+            return hasil.join('\n\n');
+        }
+
+        async function terjemahPerParagraf(orig, lang) {
+            const bagian = orig.split(/\n\s*\n/);
+            const bernomor = bagian.map((x, i) => `[[${i + 1}]]\n${x}`).join('\n\n');
+            const { text, model } = await callEzkielynaWithFallback({
+                prompt: `Terjemahkan teks berikut secara akurat dan alami ke dalam ${lang}. Jika teks berbahasa Arab, pahami konteks kitabnya dengan teliti. Teks terdiri dari ${bagian.length} paragraf bertanda [[nomor]]. Balas dengan ${bagian.length} paragraf, masing-masing diawali tanda yang sama, tanpa menggabung atau memecahnya. Pertahankan rujukan dalam kurung siku, nomor ayat, dan penanda catatan kaki. Tanpa pengantar:\n\n${bernomor}`
+            });
+            const pecah = String(text || '').split(/\[\[\s*[0-9]+\s*\]\]/).map(x => x.trim().replace(/\n+/g, ' ')).filter(Boolean);
+            return { trans: pecah.join('\n\n'), model };
+        }
 
         // OCR AI: membaca seluruh halaman lalu diterjemahkan.
         // Baca teks halaman dengan OCR AI. Hasilnya disimpan per halaman (tanpa bahasa),
         // jadi ganti bahasa atau Refresh Terjemah tidak mengulang pembacaan gambar.
         async function bacaOcrHalaman(base64Image, model, p, paksa = false) {
-            const kunci = p ? `ocrtext|${state.currentBook?.id || 'doc'}:${p}` : null;
+            const kunci = p ? `ocrtext2|${state.currentBook?.id || 'doc'}:${p}` : null;
             if (kunci && !paksa) {
                 const tersimpan = String((await TCache.get(kunci)) || '').trim();
-                if (tersimpan) return tersimpan;
+                if (tersimpan) return rapikanParagraf(tersimpan);
             }
             const bacaan = await callEzkielyna({
                 base64Image,
                 model,
-                prompt: 'Baca seluruh teks halaman kitab pada gambar ini secara teliti, dari atas ke bawah, sesuai tulisan aslinya termasuk harakat. Pertahankan persis semua rujukan dalam kurung siku (mis. [البقرة: ١٠٤]), tanda ayat ﴿ ﴾, nomor ayat, dan penanda catatan kaki seperti (١) atau (1) yang menempel di teks utama, termasuk setelah kurung siku atau di akhir baris; tulis tetap di posisinya. Abaikan hanya nomor halaman di bagian bawah. Balas HANYA teks yang terbaca, tanpa pengantar.'
+                prompt: 'Baca seluruh teks halaman kitab pada gambar ini secara teliti, dari atas ke bawah, sesuai tulisan aslinya termasuk harakat. Pertahankan persis semua rujukan dalam kurung siku (mis. [البقرة: ١٠٤]), tanda ayat ﴿ ﴾, nomor ayat, dan penanda catatan kaki seperti (١) atau (1) yang menempel di teks utama, termasuk setelah kurung siku atau di akhir baris; tulis tetap di posisinya. Pisahkan setiap paragraf dengan SATU baris kosong dan gabungkan baris-baris dalam satu paragraf. Paragraf baru dimulai pada bagian baru, contoh baru, atau komentar penulis (قلت :); kalimat pengantar riwayat tetap satu paragraf dengan isinya. Abaikan hanya nomor halaman di bagian bawah. Balas HANYA teks yang terbaca, tanpa pengantar.'
             });
             const orig = String(bacaan || '').trim();
             if (!orig) throw new Error('OCR AI tidak menghasilkan teks.');
             if (kunci && !isEncodingRefusalReply(orig)) TCache.put(kunci, orig);
-            return orig;
+            return rapikanParagraf(orig);
         }
 
         async function ocrLangsungFallback(base64Image, lang, model, p = null, opts = {}) {
             const orig = await bacaOcrHalaman(base64Image, model, p, opts.paksa === true);
-            const { text: trans, model: modelTerjemah } = await callEzkielynaWithFallback({
-                prompt: `Terjemahkan teks berikut secara akurat dan alami ke dalam ${lang}. Jika teks berbahasa Arab, pahami konteks kitab/kalimat dengan teliti. Pertahankan rujukan dalam kurung siku, nomor ayat, dan penanda catatan kaki seperti (1) apa adanya di posisinya. Tampilkan hasil terjemahannya langsung tanpa pengantar:\n\n${orig}`
-            });
-            const tanda = TANDA_OCR_APLIKASI;
+            const { trans, model: modelTerjemah } = await terjemahPerParagraf(orig, lang);
             return {
-                orig: tanda + '\n' + orig,
-                trans: tanda + '\n' + trans,
+                orig,
+                trans,
                 badge: ' • OCR AI',
                 model: modelTerjemah
             };
@@ -10093,7 +10124,10 @@ ${numbered}`
         }
         syncFullscreenButtonsUi();
         readingTracker.init();
-        initLibrary();
+        initLibrary().then(() => {
+            const terakhir = state.books.find(b => String(b.id) === localStorage.getItem('bacapdf_last_book'));
+            if (terakhir && !state.currentBook) return openBookInReader(terakhir.id);
+        }).catch(err => console.warn('Gagal membuka bacaan terakhir:', err));
     </script>
     <style>
         #contReadBtn[aria-pressed="true"] { background:#0d9488; border-color:#0d9488; color:#fff; }
@@ -10102,6 +10136,12 @@ ${numbered}`
         #contView .cont-head::after { content:""; flex:1; border-top:1px solid currentColor; opacity:.3; }
         #contView p { margin:0 0 .85em; }
         #contSentinel { min-height:56px; display:flex; align-items:center; justify-content:center; font-size:12px; font-weight:600; opacity:.8; }
+            #contView .cont-compare p[dir="rtl"] { line-height: 1.98; }
+        /* Mirroring: Arab rata kanan, Indonesia rata kiri */
+        html[data-reader-align="left"] :is(#translationResultCard,#contView) p[dir="rtl"],
+        html[data-reader-align="right"] :is(#translationResultCard,#contView) p[dir="rtl"] { text-align: right !important; }
+        html[data-reader-align="left"] :is(#translationResultCard,#contView) p[dir="ltr"],
+        html[data-reader-align="right"] :is(#translationResultCard,#contView) p[dir="ltr"] { text-align: left !important; }
     </style>
     <script>
     /* ===== BACA BERSAMBUNG (gulir vertikal antarhalaman) ===== */
@@ -10130,21 +10170,11 @@ ${numbered}`
         const setPressed = (v) => btn.setAttribute('aria-pressed', v ? 'true' : 'false');
         setPressed(wanted);
 
-        function paragraphs(text, cls) {
-            return String(text || '').split(/\n+/).filter(x => x.trim())
-                .map(x => `<p dir="${isArabicText(x) ? 'rtl' : 'ltr'}" class="reading-typography-target ${cls}">${escapeHtml(x)}</p>`).join('');
-        }
-
         function bodyHtml(r) {
-            if (state.isOcrOnlyMode) return paragraphs(r.orig, 'text-main');
-            if (!state.isCompareMode) return paragraphs(r.trans, 'text-main cont-speak');
-            const o = String(r.orig || '').split(/\n+/).filter(x => x.trim());
-            const t = String(r.trans || '').split(/\n+/).filter(x => x.trim());
-            let html = '';
-            for (let i = 0; i < Math.max(o.length, t.length); i++) {
-                html += paragraphs(o[i], 'text-sub') + paragraphs(t[i], 'text-main cont-speak');
-            }
-            return html;
+            const v = buildResultViews(r.orig, r.trans);
+            if (state.isOcrOnlyMode) return `<div class="space-y-3.5">${v.ocr}</div>`;
+            if (state.isCompareMode) return `<div class="cont-compare space-y-3.5">${v.compare}</div>`;
+            return `<div class="reading-typography-target text-main space-y-3.5">${v.clean}</div>`;
         }
 
         function pageEl(p) { return view.querySelector(`.cont-page[data-cont="${p}"]`); }
@@ -10280,7 +10310,7 @@ ${numbered}`
             if (!p) return;
             if (hit.id === 'ttsSpeakBtn') {
                 if (ttsWordSession || isTtsPlaying()) return ttsStopWordSession();
-                const roots = Array.from(pageEl(p).querySelectorAll(state.isOcrOnlyMode ? '.cont-body p' : '.cont-speak'));
+                const roots = Array.from(pageEl(p).querySelectorAll(state.isOcrOnlyMode ? '.cont-body p' : '.cont-body .tts-translate-text'));
                 if (roots.length) ttsStartWordSession(roots, { autoAdvance: false, page: p });
             } else {
                 const my = gen;
