@@ -400,6 +400,11 @@
             transform-origin: center center;
         }
 
+        /* Halaman PDF penuh tanpa latar di sekeliling (gaya pembaca buku) */
+        #pagesRenderContainer.pdf-flush { gap: 0 !important; padding-left: 0 !important; padding-right: 0 !important; padding-top: 0 !important; }
+        #pagesRenderContainer.pdf-flush .pdf-page-slot { border: 0 !important; border-radius: 0 !important; box-shadow: none !important; flex-shrink: 0; }
+        #pagesRenderContainer.pdf-flush[data-flip="vertical"] .pdf-page-slot { border-bottom: 1px solid #000 !important; box-sizing: content-box; }
+
         /* Lapisan Teks Seleksi PDF.js */
         .textLayer {
             position: absolute;
@@ -4274,8 +4279,10 @@
                 const firstPage = await state.pdfDoc.getPage(1);
                 const vp1 = firstPage.getViewport({ scale: 1 });
                 const viewportWidth = document.getElementById('pdfReaderViewport').clientWidth;
-                const availW = Math.max(260, viewportWidth - (window.innerWidth < 640 ? 20 : 64));
-                state.readerSettings.scale = Number(Math.max(0.55, Math.min(1.8, availW / vp1.width)).toFixed(2));
+                const availW = Math.max(260, viewportWidth - (window.innerWidth < 640 ? 0 : 64));
+                // HP: pas selebar layar. Layar lebar: tetap dibatasi 1.8x.
+                const fit = availW / vp1.width;
+                state.readerSettings.scale = window.innerWidth < 640 ? fit : Number(Math.max(0.55, Math.min(1.8, fit)).toFixed(2));
                 updateReaderScaleLabel();
             }
 
@@ -4346,6 +4353,7 @@
 
         async function buildReaderPages() {
             if (isTextFormat(state.docFormat)) {
+                document.getElementById('pagesRenderContainer').classList.remove('pdf-flush');
                 rebuildTextReaderPages();
                 return;
             }
@@ -4354,6 +4362,7 @@
             const horizOverlay = document.getElementById('horizontalNavOverlay');
 
             container.innerHTML = '';
+            container.classList.add('pdf-flush');
             state.pageRenderedMap.clear();
             state.pageRenderPromises.clear();
             if (pageObserver) pageObserver.disconnect();
@@ -4393,14 +4402,6 @@
                 }
             } else {
                 for (let pNum = 1; pNum <= state.totalPages; pNum++) {
-                    const divider = document.createElement('div');
-                    divider.className = 'w-full max-w-3xl flex items-center justify-between px-2 pt-1 text-[11px] font-semibold text-dim tabular-nums';
-                    divider.innerHTML = `
-                        <span>Section • Hal ${pNum}</span>
-                        <span>Hal ${pNum} / ${state.totalPages}</span>
-                    `;
-                    container.appendChild(divider);
-
                     const slot = createPageSlotElement(pNum, baseVp);
                     container.appendChild(slot);
                 }
@@ -5119,7 +5120,7 @@
             if (isTextFormat(state.docFormat)) { await updateReaderScale(1); return; }
             const p1 = await state.pdfDoc.getPage(1);
             const vp = p1.getViewport({ scale: 1 });
-            const w = document.getElementById('pdfReaderViewport').clientWidth - 24;
+            const w = document.getElementById('pdfReaderViewport').clientWidth;
             updateReaderScale(w / vp.width);
         });
         document.getElementById('setZoomFitPageBtn').addEventListener('click', async () => {
