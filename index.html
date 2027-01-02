@@ -330,6 +330,11 @@
         #compareResultView p[dir="rtl"] {
             line-height: 1.98;
         }
+        /* Baris pertama setiap paragraf menjorok 5 karakter (Arab & Indonesia, RTL ikut ke sisi kanan) */
+        .reading-typography-target p,
+        .epub-page-text p {
+            text-indent: 5ch;
+        }
         /* Saat mode Rata Kiri (default LTR), teks Arab RTL otomatis tetap rata kanan */
         html[data-reader-align="left"] .reading-typography-target p[dir="rtl"],
         html[data-reader-align="left"] #compareResultView p[dir="rtl"] {
@@ -7531,7 +7536,7 @@ ${numbered}`
             if (!state.liveTranslate.enabled || !Array.isArray(translatedParas)) return;
             const isAr = translatedParas.some(t => isArabicText(t));
             textBody.dir = isAr ? 'rtl' : 'ltr';
-            textBody.innerHTML = translatedParas.map(t => `<p style="background:var(--live-bg-color);color:var(--live-font-color);font-family:var(--live-font-family);padding:4px 8px;border-radius:6px;">${escapeHtml(t)}</p>`).join('');
+            textBody.innerHTML = translatedParas.map(t => `<p style="background:var(--live-bg-color);color:var(--live-font-color);font-family:var(--live-font-family);padding:4px 8px;border-radius:6px;text-indent:5ch;">${escapeHtml(t)}</p>`).join('');
         }
 
         function clearAllLiveTranslateLayers() {
